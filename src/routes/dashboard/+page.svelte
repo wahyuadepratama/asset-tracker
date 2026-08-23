@@ -210,33 +210,60 @@
     fabOpen = !fabOpen;
   }
 
-  function getHistoriesByAsset(assetId: string) {
-    const id = String(assetId);
-    return assetHistory
-      .filter((history) => String(history.asset_id) === id)
-      .sort((a: any, b: any) => {
-        const dateA = Number(a.year) * 100 + Number(a.month);
-        const dateB = Number(b.year) * 100 + Number(b.month);
-        return dateB - dateA;
-      });
-  }
-
   function getHistoryCutoffKey() {
     const now = new Date();
     const cutoff = new Date(now.getFullYear(), now.getMonth() - (HISTORY_VISIBLE_MONTHS - 1), 1);
     return cutoff.getFullYear() * 100 + (cutoff.getMonth() + 1);
   }
 
-  function getVisibleHistoriesByAsset(assetId: string) {
+  function buildHistoriesByAssetId(historyRows: any[]) {
     const cutoff = getHistoryCutoffKey();
-    return getHistoriesByAsset(assetId).filter(
-      (history) => Number(history.year) * 100 + Number(history.month) >= cutoff
-    );
+    const map: Record<string, { all: any[]; visible: any[] }> = {};
+
+    for (const history of historyRows) {
+      const id = String(history.asset_id);
+      if (!map[id]) map[id] = { all: [], visible: [] };
+      map[id].all.push(history);
+    }
+
+    for (const id of Object.keys(map)) {
+      map[id].all.sort((a: any, b: any) => {
+        const dateA = Number(a.year) * 100 + Number(a.month);
+        const dateB = Number(b.year) * 100 + Number(b.month);
+        return dateB - dateA;
+      });
+      map[id].visible = map[id].all.filter(
+        (history) => Number(history.year) * 100 + Number(history.month) >= cutoff
+      );
+    }
+
+    return map;
   }
 
-  function getHiddenHistoryCount(assetId: string) {
-    return Math.max(0, getHistoriesByAsset(assetId).length - getVisibleHistoriesByAsset(assetId).length);
-  }
+  // Explicit deps: helper call di template tidak track assetHistory/assets (Svelte 5).
+  let historiesByAssetId: Record<string, { all: any[]; visible: any[] }> = {};
+  $: historiesByAssetId = buildHistoriesByAssetId(assetHistory);
+  $: visibleCategories = (() => {
+    void assets;
+    void assetCategories;
+    void zeroValueAsset;
+    return getVisibleCategories();
+  })();
+  $: selectedCategoryAssets = (() => {
+    void assets;
+    void zeroValueAsset;
+    if (!selectedCategoryId) return [];
+    return getVisibleAssetsByCategory(selectedCategoryId);
+  })();
+  $: categoryTotalsById = (() => {
+    void assets;
+    void zeroValueAsset;
+    const totals: Record<string, number> = {};
+    for (const category of assetCategories) {
+      totals[String(category.id)] = getCategoryTotal(category.id);
+    }
+    return totals;
+  })();
 
   function formatLastUpdate(asset: any) {
     if (!asset?.last_update_year || !asset?.last_update_month) return 'Belum ada update';
@@ -496,7 +523,7 @@
   });
 
   function rearrangeAssetHistory() {
-    assetHistory = assetHistory.sort((a: any, b: any) => {
+    assetHistory = [...assetHistory].sort((a: any, b: any) => {
       const dateA = Number(a.year) * 100 + Number(a.month);
       const dateB = Number(b.year) * 100 + Number(b.month);
       return dateB - dateA;
@@ -800,7 +827,15 @@
             throw new Error('Failed to add asset history for asset ' + selectedAsset.name);
           }
 
-        assetHistory = [...assetHistory, res.data[0]];
+        const created = res.data?.[0];
+        if (!created) {
+          throw new Error('Server tidak mengembalikan data riwayat baru');
+        }
+
+        assetHistory = [...assetHistory, created];
+        const assetId = String(selectedAsset.id);
+        expandedHistory = { ...expandedHistory, [assetId]: true };
+        showAddAssetHistoryModal = false;
         refreshDerivedData();
 
     } catch (err) {
@@ -818,19 +853,20 @@
       return;
     }
 
-    deletingHistoryId = String(assetHistoryId);
+    const historyId = String(assetHistoryId);
+    deletingHistoryId = historyId;
     try {
       const { access_token } = await getAccessToken(user.id);
       if (!access_token) {
         throw new Error('Failed to get access token');
       }
 
-      const res = await deleteAssetHistory(access_token, assetHistoryId);
+      const res = await deleteAssetHistory(access_token, historyId);
       if (Math.floor(res.status / 100) !== 2) {
         throw new Error('Failed to delete asset history');
       }
 
-      assetHistory = assetHistory.filter((history) => history.id !== assetHistoryId);
+      assetHistory = assetHistory.filter((history) => String(history.id) !== historyId);
       refreshDerivedData();
 
     } catch (err) {
@@ -1150,10 +1186,10 @@
   {/if}
 
   {#if activeView === 'data'}
-    {#if getVisibleCategories().length > 0}
+    {#if visibleCategories.length > 0}
       <div class="data-split">
         <aside class="category-pane">
-          {#each getVisibleCategories() as category (category.id)}
+          {#each visibleCategories as category (category.id)}
             <button
               type="button"
               class="category-item"
@@ -1166,14 +1202,13 @@
                   <span class="badge badge--danger">Hutang</span>
                 {/if}
               </span>
-              <span class="category-item__total">{getCategoryTotal(category.id).toLocaleString('id-ID')}</span>
+              <span class="category-item__total">{(categoryTotalsById[String(category.id)] ?? 0).toLocaleString('id-ID')}</span>
             </button>
           {/each}
         </aside>
         <div class="asset-pane">
           {#if selectedCategoryData}
             {@const category = selectedCategoryData}
-            {@const categoryAssets = getVisibleAssetsByCategory(category.id)}
             <article class="category-card">
               <header class="category-header">
                 <div class="category-meta">
@@ -1223,8 +1258,9 @@
                 </div>
               </header>
               <div class="card-scroll">
-                {#if categoryAssets.length > 0}
-                  {#each categoryAssets as asset (asset.id)}
+                {#if selectedCategoryAssets.length > 0}
+                  {#each selectedCategoryAssets as asset (asset.id)}
+                    {@const assetHistories = historiesByAssetId[String(asset.id)] ?? { all: [], visible: [] }}
                     <section class="asset-card">
                       <div class="asset-header">
                         <div>
@@ -1245,14 +1281,14 @@
                         <span class="update-meta">Terakhir update: {formatLastUpdate(asset)}</span>
                       </div>
                       <div class="history-list">
-                        {#if getHistoriesByAsset(asset.id).length > 0}
+                        {#if assetHistories.all.length > 0}
                           <button type="button" class="history-toggle" on:click={() => toggleHistory(asset.id)}>
-                            <span>Riwayat ({getHistoriesByAsset(asset.id).length})</span>
+                            <span>Riwayat ({assetHistories.all.length})</span>
                             <Icon icon={expandedHistory[String(asset.id)] ? 'mdi:chevron-up' : 'mdi:chevron-down'} width="18" height="18" />
                           </button>
                           {#if expandedHistory[String(asset.id)]}
                             <div class="history-scroll">
-                              {#each getVisibleHistoriesByAsset(asset.id) as history (history.id)}
+                              {#each assetHistories.visible as history (history.id)}
                                 <div class="history-item">
                                   <div class="history-main">
                                     <span class="history-date">{monthLabels[Number(history.month) - 1]} {history.year}</span>
@@ -1280,7 +1316,7 @@
                                   </button>
                                 </div>
                               {/each}
-                              {#if getHiddenHistoryCount(asset.id) > 0}
+                              {#if assetHistories.all.length > assetHistories.visible.length}
                                 <p class="history-more-hint">
                                   Menampilkan {HISTORY_VISIBLE_MONTHS} bulan terakhir.
                                   Riwayat lebih lama bisa dicek di modul Statistik.

@@ -49,7 +49,8 @@ export function getLatestHistory(
   history: AssetHistoryRow[],
   assetId: string
 ): AssetHistoryRow | null {
-  const rows = sortHistoryAsc(history.filter((row) => row.asset_id === assetId));
+  const id = String(assetId);
+  const rows = sortHistoryAsc(history.filter((row) => String(row.asset_id) === id));
   return rows.length ? rows[rows.length - 1] : null;
 }
 
@@ -59,10 +60,11 @@ export function resolveHistoryAt(
   year: number,
   month: number
 ): AssetHistoryRow | null {
+  const id = String(assetId);
   const key = toYearMonthKey(year, month);
   const rows = sortHistoryAsc(
     history.filter(
-      (row) => row.asset_id === assetId && toYearMonthKey(row.year, row.month) <= key
+      (row) => String(row.asset_id) === id && toYearMonthKey(row.year, row.month) <= key
     )
   );
   return rows.length ? rows[rows.length - 1] : null;
