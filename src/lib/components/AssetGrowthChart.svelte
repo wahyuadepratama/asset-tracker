@@ -2,58 +2,73 @@
   import { onMount, onDestroy } from 'svelte';
   import Chart from 'chart.js/auto';
 
-  // assetHistory bisa berisi total_assets dalam bentuk string (misal: "2.5M", "1.2K") atau number
-  export let assetHistory: { date: string; total_assets: number | string }[] = [];
+  export let assetHistory: { date: string; total_assets?: number | string }[] = [];
+  export let allowNegative = false;
+  /** mom = monthly points, yoy = year-end snapshot per year */
+  export let groupBy: 'mom' | 'yoy' = 'mom';
 
   let canvasEl: HTMLCanvasElement | null = null;
   let chartAssetGrowth: Chart | undefined;
 
-  // Fungsi untuk mengubah string "2.5M" atau "1.2K" ke number
   function parseAssetValue(val: string | number): number {
     if (typeof val === 'number') return val;
     if (typeof val === 'string') {
-      if (val.endsWith('M')) {
-        return parseFloat(val) * 1_000_000;
-      }
-      if (val.endsWith('K')) {
-        return parseFloat(val) * 1_000;
-      }
+      if (val.endsWith('M')) return parseFloat(val) * 1_000_000;
+      if (val.endsWith('K')) return parseFloat(val) * 1_000;
       return parseFloat(val);
     }
     return 0;
   }
 
-  // Format data bulanan dan cari min/max untuk sumbu Y
+  function monthKey(dateStr: string): string {
+    return String(dateStr).slice(0, 7);
+  }
+
   function formatChartData() {
     const monthlyData: { [month: string]: number } = {};
 
-    assetHistory.forEach(item => {
-      const month = new Date(item.date).toISOString().slice(0, 7); // format: YYYY-MM
+    assetHistory.forEach((item) => {
+      const month = monthKey(item.date);
       if (!monthlyData[month]) monthlyData[month] = 0;
-      let value = parseAssetValue(item.total_assets);
-      if (value < 0) value = value * -1;
+      let value = parseAssetValue((item as any).total_assets ?? 0);
+      if (!allowNegative && value < 0) value *= -1;
       monthlyData[month] += value;
     });
 
-    const labels = Object.keys(monthlyData).sort();
-    const data = labels.map(month => monthlyData[month]);
+    const months = Object.keys(monthlyData).sort();
 
-    // Cari min dan max value dari data
-    let min = Math.min(...data);
-    let max = Math.max(...data);
+    if (groupBy === 'yoy') {
+      const yearly: { [year: string]: { month: string; value: number } } = {};
+      for (const month of months) {
+        const year = month.slice(0, 4);
+        if (!yearly[year] || month > yearly[year].month) {
+          yearly[year] = { month, value: monthlyData[month] };
+        }
+      }
+      const labels = Object.keys(yearly).sort();
+      const data = labels.map((year) => yearly[year].value);
+      let min = data.length ? Math.min(...data) : 0;
+      let max = data.length ? Math.max(...data) : 0;
+      if (min === max) {
+        min = min * 0.95;
+        max = max * 1.05;
+      }
+      return { labels, data, minY: min, maxY: max, mode: 'yoy' as const };
+    }
 
-    // Untuk sumbu Y, gunakan range hanya dari min ke max (tidak terlalu jauh)
-    // Jika min == max, supaya chart tetap terlihat, buat min sedikit lebih kecil
+    const labels = months;
+    const data = labels.map((month) => monthlyData[month]);
+    let min = data.length ? Math.min(...data) : 0;
+    let max = data.length ? Math.max(...data) : 0;
     if (min === max) {
       min = min * 0.95;
       max = max * 1.05;
     }
 
-    return { labels, data, minY: min, maxY: max };
+    return { labels, data, minY: min, maxY: max, mode: 'mom' as const };
   }
 
   function formatValue(num: number | string): string {
-    // Jika input string seperti "7.31K", "0.02M", dst, parse dulu ke number
     let n: number;
     if (typeof num === 'string') {
       const match = num.match(/^([\d.,]+)\s*([KMB])?$/i);
@@ -71,47 +86,50 @@
       n = num;
     }
 
-    // Format ke "1M", "500K", dst tanpa Rupiah dan tanpa angka di belakang koma
     if (n >= 1_000_000_000) {
       return (n / 1_000_000_000).toFixed(n % 1_000_000_000 === 0 ? 0 : 2).replace(/\.00$/, '') + 'B';
-    } else if (n >= 1_000_000) {
-      return (n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 2).replace(/\.00$/, '') + 'M';
-    } else if (n >= 1_000) {
-      return (n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 2).replace(/\.00$/, '') + 'K';
-    } else {
-      return n.toLocaleString('id-ID');
     }
+    if (n >= 1_000_000) {
+      return (n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 2).replace(/\.00$/, '') + 'M';
+    }
+    if (n >= 1_000) {
+      return (n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 2).replace(/\.00$/, '') + 'K';
+    }
+    return n.toLocaleString('id-ID');
   }
 
   function formatMonthLabel(label: string): string {
-    // label: "2024-03"
     const [year, month] = label.split('-');
-    const bulan = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
-    ];
+    const bulan = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     return `${bulan[parseInt(month, 10) - 1]} ${year}`;
   }
 
+  function formatAxisLabel(label: string, mode: 'mom' | 'yoy'): string {
+    if (mode === 'yoy') return label;
+    return formatMonthLabel(label);
+  }
+
   function renderChart() {
-    const { labels, data, minY, maxY } = formatChartData();
+    if (!canvasEl) return;
+    const { labels, data, minY, maxY, mode } = formatChartData();
 
     if (chartAssetGrowth) {
       chartAssetGrowth.destroy();
     }
+    if (!labels.length) return;
 
-    chartAssetGrowth = new Chart(canvasEl!, {
+    chartAssetGrowth = new Chart(canvasEl, {
       type: 'line',
       data: {
-        labels: labels.map(formatMonthLabel),
+        labels: labels.map((label) => formatAxisLabel(label, mode)),
         datasets: [{
-          label: 'Total Items',
+          label: 'Total Aset',
           data,
           borderColor: '#2563eb',
-          backgroundColor: 'rgba(79, 140, 255, 0.15)',
+          backgroundColor: 'rgba(37, 99, 235, 0.12)',
           fill: true,
-          tension: 0.5,
-          pointRadius: 7,
+          tension: 0.35,
+          pointRadius: 4,
           pointBackgroundColor: '#2563eb',
         }]
       },
@@ -122,8 +140,8 @@
           legend: { display: false },
           title: {
             display: true,
-            text: 'Total in Currency',
-            font: { size: 18 }
+            text: mode === 'yoy' ? 'Snapshot akhir tahun' : 'Nilai dalam mata uang',
+            font: { size: 14 }
           },
           tooltip: {
             callbacks: {
@@ -135,10 +153,9 @@
         },
         scales: {
           y: {
-            min: 0,
+            min: allowNegative ? Math.min(0, minY) : 0,
             max: maxY * 1.1,
-            beginAtZero: true,
-            grace: '2%',
+            beginAtZero: !allowNegative,
             ticks: {
               callback: function(val: any) {
                 return formatValue(val);
@@ -147,9 +164,7 @@
             }
           },
           x: {
-            ticks: {
-              padding: 8
-            }
+            ticks: { padding: 8 }
           }
         }
       }
@@ -160,8 +175,7 @@
     renderChart();
   });
 
-  // Update chart jika assetHistory berubah
-  $: assetHistory, renderChart();
+  $: assetHistory, groupBy, renderChart();
 
   onDestroy(() => {
     chartAssetGrowth?.destroy();

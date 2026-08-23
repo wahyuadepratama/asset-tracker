@@ -11,10 +11,10 @@
   --color-shadow: rgba(0, 0, 0, 0.08);
 
   /* Untuk layout dashboard dan login */
-  --color-bg: #f7fafc;
-  --color-header-bg: linear-gradient(90deg, #4f8cff 0%, #4f8dffa5 100%);
+  --color-bg: #f5f7fb;
+  --color-header-bg: #2563eb;
   --color-header-text: #fff;
-  --color-header-shadow: 0 2px 8px rgba(79, 140, 255, 0.08);
+  --color-header-shadow: none;
   --color-footer-bg: #e9f1fb;
   --color-footer-text: #4f8cff;
   --color-footer-text-2: #1d1f20;

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import Chart from 'chart.js/auto';
+  import { donutInsideLabels } from '$lib/chart/donutInsideLabels';
 
   // assets: array of { id, name, category_id, value, ... }
   export let assets: any[] = [];
@@ -8,7 +9,7 @@
   export let assetCategories: any[] = [];
 
   let pieCanvas: HTMLCanvasElement | null = null;
-  let allocationChart: Chart | undefined;
+  let allocationChart: Chart<'doughnut'> | undefined;
 
   // Defensive: Only build map if array is valid
   $: categoryMap = Array.isArray(assetCategories)
@@ -19,50 +20,44 @@
       )
     : {};
 
-  // Prepare pie chart data by looping assetCategories and summing asset.total_value
+  // Prepare pie chart data: one slice per category (sum of assets)
   function getPieData() {
-    console.log(assets);
-    console.log(assetCategories);
     const labels: string[] = [];
     const data: number[] = [];
     const backgroundColor: string[] = [];
 
-    // Defensive: ensure assetCategories is Array and each object has an id and name
     if (!Array.isArray(assetCategories)) return { labels, data, backgroundColor };
 
     assetCategories.forEach((category, idx) => {
       if (!category || typeof category.id === "undefined" || typeof category.name === "undefined") return;
-      // Get all assets in this category
       const assetsInCategory = Array.isArray(assets)
         ? assets.filter(
             asset => asset && typeof asset.category_id !== "undefined" && asset.category_id === category.id
           )
         : [];
-      // Calculate total_value for this category
-      let totalValue = 0;
-      for (const asset of assetsInCategory) {
-        // Defensive: asset guard
-        if (!asset) continue;
+
+      let total = 0;
+      assetsInCategory.forEach((asset) => {
+        if (!asset) return;
         let val = 0;
         if (typeof asset.total_value === 'string') {
           val = parseFloat(asset.total_value.replace(/,/g, '')) || 0;
         } else if (typeof asset.total_value === 'number') {
           val = asset.total_value || 0;
         } else if (asset.value !== undefined) {
-          // fallback for legacy code if asset.value exists instead of total_value
           if (typeof asset.value === 'string') {
             val = parseFloat(asset.value.replace(/,/g, '')) || 0;
           } else if (typeof asset.value === 'number') {
             val = asset.value || 0;
           }
         }
-        if (!isNaN(val)) totalValue += val;
-      }
-      if (totalValue > 0) {
-        // We add plain name here, and the percent will be added later after all values are known
+        total += Math.abs(val);
+      });
+
+      if (total > 0) {
         labels.push(category.name);
         backgroundColor.push(category.color || palette[idx % palette.length]);
-        data.push(totalValue);
+        data.push(total);
       }
     });
 
@@ -84,69 +79,46 @@
 
     const { labels, data, backgroundColor } = getPieData();
 
-    // Don't render if empty
     if (!labels.length || !data.length) {
       allocationChart?.destroy();
       return;
     }
 
-    // Prepare percent for each label, and create new labels including percent
-    const total = data.reduce((a, b) => a + b, 0);
-    const labelsWithPercent = labels.map((name, idx) => {
-      const value = data[idx];
-      const percent = total > 0 ? (value / total * 100).toFixed(2) : "0.00";
-      return `${name} (${percent}%)`;
-    });
-
     if (allocationChart) {
       allocationChart.destroy();
     }
-    allocationChart = new Chart(pieCanvas, {
-      type: 'pie',
+    allocationChart = new Chart<'doughnut'>(pieCanvas, {
+      type: 'doughnut',
+      plugins: [donutInsideLabels],
       data: {
-        labels: labelsWithPercent, // <-- Updated!
+        labels,
         datasets: [
           {
             data,
             backgroundColor,
-            borderWidth: 1,
+            borderWidth: 2,
             borderColor: "#fff",
           }
         ]
       },
       options: {
         responsive: true,
+        maintainAspectRatio: true,
+        cutout: '54%',
         plugins: {
-          legend: {
-            position: 'bottom',
-            labels: {
-              usePointStyle: true,
-              font: { size: 14 }
-            }
-          },
-          title: {
-            display: true,
-            text: 'Asset Allocation by Category',
-            font: { size: 18 }
-          },
+          legend: { display: false },
+          title: { display: false },
           tooltip: {
             callbacks: {
               label: function(context) {
-                // tooltipSelector will display the same as legend label, but also value and percent
-                const labelWithPercent = context.label || '';
+                const name = context.label || '';
                 const value = context.parsed || 0;
-                // Extract percentage from label if present, but recalculate to ensure accurate
                 const datasetData = Array.isArray(context.dataset.data)
                   ? context.dataset.data
                   : [];
-                const total = datasetData.reduce((a: number, b: number) => a + b, 0);
+                const total = (datasetData as number[]).reduce((a, b) => a + Number(b || 0), 0);
                 const percent = total > 0 ? (value / total * 100).toFixed(2) : "0.00";
-                // Instead of duplicating percent, just show: CategoryName (xx.xx%) : value
-                // Try to make it clear but not duplicate the percent
-                // Let's only show: CategoryName: value (xx.xx%)
-                // To extract category name, remove ' (xx.xx%)' from context.label if present
-                let simpleLabel = labelWithPercent.replace(/\s*\([\d.]+%?\)\s*$/, '');
-                return `${simpleLabel}: ${value.toLocaleString('id-ID')} (${percent}%)`;
+                return `${name}: ${value.toLocaleString('id-ID')} (${percent}%)`;
               }
             }
           }
@@ -171,11 +143,11 @@
 </script>
 
 {#if Array.isArray(assets) && assets.length > 0 && Array.isArray(assetCategories) && assetCategories.length > 0}
-  <div style="width: 100%; max-width: 480px; margin: 0 auto; padding: 1rem;">
+  <div style="width: 100%; max-width: 280px; margin: 0 auto; padding: 0.35rem 0;">
     <canvas bind:this={pieCanvas} style="width:100%;"></canvas>
   </div>
 {:else}
-  <div style="text-align:center; padding: 2rem;">
-    <p>No assets available for allocation chart.</p>
+  <div style="text-align:center; padding: 1.25rem;">
+    <p>Belum ada data alokasi.</p>
   </div>
 {/if}

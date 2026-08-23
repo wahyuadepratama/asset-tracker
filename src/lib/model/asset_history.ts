@@ -5,11 +5,8 @@ import axios from "axios";
 export const getAssetHistory = async (
   access_token: string
 ) => {
-  const end_year = new Date().getFullYear();
-  const start_year = end_year - 2;
-
   const res = await axios.get(
-    `${import.meta.env.VITE_SUPABASE_URL}/rest/v1/asset_history?select=*&order=year.desc,month.desc&year=gte.${start_year}&year=lte.${end_year}`,
+    `${import.meta.env.VITE_SUPABASE_URL}/rest/v1/asset_history?select=*&order=year.desc,month.desc`,
     {
       headers: {
         'apikey': import.meta.env.VITE_SUPABASE_ANON_KEY,

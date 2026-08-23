@@ -4,6 +4,7 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { getCurrentUser, logout } from '$lib/supabase/auth';
+  import { dashboardView, type DashboardView } from '$lib/stores/dashboard';
 
   let showDropdown = false;
   let username: any = {};
@@ -33,41 +34,100 @@
   function closeDropdown() {
     showDropdown = false;
   }
+
+  function setView(view: DashboardView) {
+    dashboardView.set(view);
+  }
 </script>
 
-<div class="layout-container">
-  <header class="center-header">
-    <span class="header-title">Asset Tracker</span>
-    <div class="user-menu-container">
-      <button class="user-avatar-btn" on:click={toggleDropdown} aria-label="User menu" style="color: white;">
-        <Icon icon="mdi:account-circle" width="38" height="38" class="user-avatar-icon" color="white" />
-      </button>
-      {#if showDropdown}
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="dropdown-backdrop" on:click={closeDropdown} role="button" tabindex="0"></div>
-        <div class="user-dropdown">
-          <div class="user-info">
-            <div class="user-name">{username}</div>
-          </div>
-          <div class="dropdown-divider"></div>
-          <ul class="dropdown-list">
-            <li>
-              <button class="dropdown-item logout" on:click={handleLogout}>
-                <Icon icon="mdi:logout" width="20" /> <span>Sign out</span>
-              </button>
-            </li>
-          </ul>
-        </div>
-      {/if}
+<div class="app-shell">
+  <aside class="sidebar" aria-label="Navigasi desktop">
+    <div class="sidebar-brand">
+      <span class="brand-mark">AT</span>
+      <div>
+        <p class="brand-kicker">Portfolio</p>
+        <h1 class="brand-title">Asset Tracker</h1>
+      </div>
     </div>
-  </header>
-  <main>
-    <slot {currentUser} />
-  </main>
-  <footer class="center-footer">
-    &copy; {new Date().getFullYear()} Asset Tracker
-  </footer>
+
+    <nav class="sidebar-nav">
+      <button
+        type="button"
+        class="nav-item"
+        class:nav-item--active={$dashboardView === 'data'}
+        on:click={() => setView('data')}
+      >
+        <Icon icon="mdi:database-outline" width="18" height="18" />
+        Data Aset
+      </button>
+      <button
+        type="button"
+        class="nav-item"
+        class:nav-item--active={$dashboardView === 'statistics'}
+        on:click={() => setView('statistics')}
+      >
+        <Icon icon="mdi:chart-areaspline" width="18" height="18" />
+        Statistik
+      </button>
+      <button
+        type="button"
+        class="nav-item"
+        class:nav-item--active={$dashboardView === 'compounding'}
+        on:click={() => setView('compounding')}
+      >
+        <Icon icon="mdi:chart-bell-curve-cumulative" width="18" height="18" />
+        Compounding
+      </button>
+    </nav>
+
+    <div class="sidebar-user">
+      <div class="user-chip">
+        <Icon icon="mdi:account-circle" width="28" height="28" />
+        <span class="user-email">{username || 'Memuat...'}</span>
+      </div>
+      <button type="button" class="logout-btn" on:click={handleLogout}>
+        <Icon icon="mdi:logout" width="18" height="18" />
+        Keluar
+      </button>
+    </div>
+  </aside>
+
+  <div class="app-content">
+    <header class="mobile-header">
+      <span class="header-title">Asset Tracker</span>
+      <div class="user-menu-container">
+        <button class="user-avatar-btn" on:click={toggleDropdown} aria-label="User menu">
+          <Icon icon="mdi:account-circle" width="32" height="32" />
+        </button>
+        {#if showDropdown}
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="dropdown-backdrop" on:click={closeDropdown} role="button" tabindex="0"></div>
+          <div class="user-dropdown">
+            <div class="user-info">
+              <div class="user-name">{username}</div>
+            </div>
+            <div class="dropdown-divider"></div>
+            <ul class="dropdown-list">
+              <li>
+                <button class="dropdown-item logout" on:click={handleLogout}>
+                  <Icon icon="mdi:logout" width="20" /> <span>Sign out</span>
+                </button>
+              </li>
+            </ul>
+          </div>
+        {/if}
+      </div>
+    </header>
+
+    <main>
+      <slot {currentUser} />
+    </main>
+
+    <footer class="mobile-footer">
+      &copy; {new Date().getFullYear()} Asset Tracker
+    </footer>
+  </div>
 </div>
 
 <style>
@@ -75,12 +135,23 @@
     box-sizing: border-box;
   }
 
-  .layout-container {
+  .app-shell {
     min-height: 100vh;
     display: flex;
-    flex-direction: column;
-    background: var(--color-bg);
+    background: #f5f7fb;
     font-family: 'Inter', 'Segoe UI', Arial, sans-serif;
+    color: #0f172a;
+  }
+
+  .sidebar {
+    display: none;
+  }
+
+  .app-content {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
   }
 
   main {
@@ -89,47 +160,26 @@
     max-width: 430px;
     margin: 0 auto;
     padding: 1rem 1rem 6rem;
-    box-sizing: border-box;
   }
 
-  .center-header {
-    background: var(--color-header-bg);
-    color: var(--color-header-text);
-    padding: 1rem 1.25rem;
-    font-size: 1.15rem;
+  .mobile-header {
+    background: #fff;
+    color: #0f172a;
+    padding: 0.9rem 1rem;
+    font-size: 1.05rem;
     font-weight: 700;
-    letter-spacing: 0.5px;
-    max-width: 430px !important;
-    box-shadow: var(--color-header-shadow);
     display: flex;
     justify-content: space-between;
     align-items: center;
-    text-align: center;
-    margin-left: auto;
-    margin-right: auto;
     width: 100%;
+    max-width: 430px;
+    margin: 0 auto;
+    border-bottom: 1px solid #e8eef6;
     position: relative;
-    min-width: 0;
   }
 
-  .center-footer {
-    background: var(--color-header-bg);
-    color: var(--color-header-text);
-    padding: 0.85rem 1.25rem;
-    font-size: 0.65rem;
-    font-weight: 500;
-    letter-spacing: 0.5px;
-    max-width: 430px !important;
-    box-shadow: var(--color-header-shadow);
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    text-align: center;
-    margin-left: auto;
-    margin-right: auto;
-    width: 100%;
-    position: relative;
-    min-width: 0;
+  .mobile-footer {
+    display: none;
   }
 
   .header-title {
@@ -149,16 +199,14 @@
     border: none;
     cursor: pointer;
     padding: 0;
-    margin-left: 1rem;
-    border-radius: 50%;
-    overflow: hidden;
+    color: #334155;
     display: flex;
     align-items: center;
   }
 
   .dropdown-backdrop {
     position: fixed;
-    top: 0; left: 0; right: 0; bottom: 0;
+    inset: 0;
     z-index: 10;
     background: transparent;
   }
@@ -166,32 +214,25 @@
   .user-dropdown {
     position: absolute;
     right: 0;
-    top: 48px;
+    top: 42px;
     min-width: 220px;
     background: #fff;
     color: #222;
-    border-radius: 10px;
-    box-shadow: 0 8px 32px rgba(0,0,0,0.18), 0 1.5px 4px rgba(0,0,0,0.08);
+    border-radius: 12px;
+    box-shadow: 0 8px 28px rgba(15, 23, 42, 0.12);
     z-index: 30;
-    padding: 0.5rem 0;
-    margin-top: 0.5rem;
-    font-size: 1rem;
-    animation: dropdownFadeIn 0.18s;
-  }
-
-  @keyframes dropdownFadeIn {
-    from { opacity: 0; transform: translateY(-10px);}
-    to { opacity: 1; transform: translateY(0);}
+    padding: 0.4rem 0;
+    border: 1px solid #e8eef6;
   }
 
   .user-info {
-    padding: 0.7rem 1.2rem 0.5rem 1.2rem;
-    border-bottom: 1px solid #f0f0f0;
+    padding: 0.7rem 1.2rem 0.5rem;
   }
+
   .user-name {
     font-weight: 600;
-    font-size: 1.08rem;
-    margin-bottom: 2px;
+    font-size: 0.92rem;
+    overflow-wrap: anywhere;
   }
 
   .dropdown-list {
@@ -209,12 +250,8 @@
     background: none;
     border: none;
     color: #222;
-    text-decoration: none;
-    font-size: 1rem;
+    font-size: 0.95rem;
     cursor: pointer;
-    transition: background 0.13s;
-    border-radius: 0;
-    outline: none;
   }
 
   .dropdown-item span {
@@ -222,51 +259,155 @@
     text-align: left;
   }
 
-  .dropdown-item:hover,
-  .dropdown-item:focus {
-    background: #f5f6fa;
-    color: #1a73e8;
-  }
-
   .dropdown-item.logout {
     color: #d32f2f;
     font-weight: 500;
-  }
-  .dropdown-item.logout:hover,
-  .dropdown-item.logout:focus {
-    background: #ffeaea;
-    color: #b71c1c;
   }
 
   .dropdown-divider {
     height: 1px;
     background: #f0f0f0;
     margin: 0.2em 0;
-    border: none;
   }
 
-  @media (min-width: 431px) {
-    .layout-container {
-      background: linear-gradient(180deg, #e8eef8 0%, var(--color-bg) 120px);
+  @media (min-width: 900px) {
+    .app-shell {
+      display: grid;
+      grid-template-columns: 260px 1fr;
+      background: #f3f6fb;
     }
-    .center-header,
-    .center-footer,
-    main {
-      box-shadow: 0 0 0 1px rgba(79, 140, 255, 0.06);
-    }
-  }
 
-  @media (max-width: 430px) {
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 1.35rem;
+      background: #fff;
+      border-right: 1px solid #e6edf6;
+      padding: 1.6rem 1.1rem;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+
+    .app-content {
+      overflow: auto;
+    }
+
+    .sidebar-brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0 0.4rem;
+    }
+
+    .brand-mark {
+      width: 2.2rem;
+      height: 2.2rem;
+      border-radius: 0.7rem;
+      background: #2563eb;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.78rem;
+      font-weight: 700;
+    }
+
+    .brand-kicker {
+      margin: 0;
+      font-size: 0.68rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #94a3b8;
+      font-weight: 600;
+    }
+
+    .brand-title {
+      margin: 0.1rem 0 0;
+      font-size: 1rem;
+      font-weight: 700;
+    }
+
+    .sidebar-nav {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+
+    .nav-item {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: #475569;
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      padding: 0.72rem 0.85rem;
+      border-radius: 0.85rem;
+      cursor: pointer;
+      font-size: 0.9rem;
+      font-weight: 600;
+      text-align: left;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    .nav-item--active {
+      background: #eff6ff;
+      color: #1d4ed8;
+    }
+
+    .nav-item:hover {
+      background: #f8fafc;
+    }
+
+    .sidebar-user {
+      margin-top: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+      padding-top: 1rem;
+      border-top: 1px solid #e8eef6;
+    }
+
+    .user-chip {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      color: #334155;
+      font-size: 0.8rem;
+      padding: 0 0.3rem;
+    }
+
+    .user-email {
+      overflow-wrap: anywhere;
+      line-height: 1.35;
+    }
+
+    .logout-btn {
+      border: 1px solid #fee2e2;
+      background: #fff;
+      color: #dc2626;
+      border-radius: 0.75rem;
+      padding: 0.6rem 0.75rem;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.4rem;
+      cursor: pointer;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+
+    .mobile-header,
+    .mobile-footer {
+      display: none;
+    }
+
     main {
-      padding: 0.85rem 0.85rem 6rem;
-    }
-    .center-header {
-      padding: 0.9rem 1rem;
-      font-size: 1.05rem;
-    }
-    .user-dropdown {
-      min-width: 170px;
-      font-size: 0.97rem;
+      max-width: 1240px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 2rem 2.4rem 3rem;
     }
   }
 </style>

@@ -6,7 +6,13 @@
   import { getCurrentUser, getAccessToken } from '$lib/supabase/auth';
   import { getAssetCategories, addAssetCategory, deleteAssetCategory, updateAssetCategory } from '$lib/model/asset_categories';
   import { getAssets, addAsset, deleteAsset } from '$lib/model/assets';
-  import { getAssetHistory, addAssetHistory, deleteAssetHistory, getDataChart, getDataChartByCategory } from '$lib/model/asset_history';
+  import { getAssetHistory, addAssetHistory, deleteAssetHistory } from '$lib/model/asset_history';
+  import { dashboardView, dashboardCommands } from '$lib/stores/dashboard';
+  import { applyCurrentSnapshots, buildCarryForwardChartData } from '$lib/utils/asset-carry-forward';
+  import {
+    estimateCompoundingFromCategory,
+    type CompoundingHistoryEstimate
+  } from '$lib/utils/compounding-estimate';
 
   import Modal from '$lib/components/Modal.svelte';
   import AssetGrowthChart from '$lib/components/AssetGrowthChart.svelte';
@@ -14,8 +20,13 @@
   import AssetAllocationPie from '$lib/components/AssetAllocationPie.svelte';
   import AssetAllocationDoughnutExLiability from '$lib/components/AssetAllocationDoughnutExLiability.svelte';
   import AssetAllocationPieLiabilityvsNon from '$lib/components/AssetAllocationPieLiabilityvsNon.svelte';
+  import AssetCustomDonut from '$lib/components/AssetCustomDonut.svelte';
+  import CompoundingGrowthChart from '$lib/components/CompoundingGrowthChart.svelte';
 
   let loading = true;
+  let deletingCategoryId = '';
+  let deletingAssetId = '';
+  let deletingHistoryId = '';
 
   let assetCategories: any[] = [];
   let assets: any[] = [];
@@ -24,6 +35,8 @@
   let selectedChartCategoryId: string = 'all';
   let startYear: string = '';
   let endYear: string = '';
+  /** mom = month-to-month, yoy = year-over-year (snapshot akhir tahun) */
+  let chartGroupBy: 'mom' | 'yoy' = 'mom';
   let currentYear: number = new Date().getFullYear();
 
   let showAddCategoryModal = false;
@@ -47,17 +60,57 @@
   let displayValueCurrency = '';
   let zeroValueAsset = 'show';
 
-  let expandedCategories: Record<string, boolean> = {};
-
-  type ActiveView = 'data' | 'statistics';
-  let activeView: ActiveView = 'data';
+  type ActiveView = 'data' | 'statistics' | 'compounding';
+  type CompoundingPoint = {
+    month: number;
+    balance: number;
+    contribution: number;
+    interest: number;
+  };
+  type CompoundingSourceOption = {
+    id: string;
+    label: string;
+    value: number;
+  };
   let showAppMenu = false;
+  let expandedHistory: Record<string, boolean> = {};
+  const HISTORY_VISIBLE_MONTHS = 12;
+
+  let compoundingInitialAmount = 10_000_000;
+  let compoundingMonthlyContribution = 1_000_000;
+  let compoundingAnnualRate = 12;
+  let compoundingYears = 10;
+  let compoundingPerYear = 12;
+  let compoundingGrowthPoints: CompoundingPoint[] = [];
+  let compoundingFinalBalance = 0;
+  let compoundingTotalContribution = 0;
+  let compoundingTotalInterest = 0;
+  let compoundingAssetSourceCategoryId = 'all';
+  let compoundingAssetSourceId = '';
+  let compoundingSourceOptions: CompoundingSourceOption[] = [];
+  let compoundingHistoryEstimate: CompoundingHistoryEstimate | null = null;
+  let compoundingHistoryEstimateError = '';
+  let compoundingEstimateCategoryId = '';
 
   const monthLabels = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
+  $: activeView = $dashboardView;
+
   function setActiveView(view: ActiveView) {
-    activeView = view;
+    dashboardView.set(view);
     showAppMenu = false;
+  }
+
+  function getViewEyebrow(view: ActiveView) {
+    if (view === 'statistics') return 'Ringkasan';
+    if (view === 'compounding') return 'Simulasi';
+    return 'Portfolio';
+  }
+
+  function getViewTitle(view: ActiveView) {
+    if (view === 'statistics') return 'Statistik';
+    if (view === 'compounding') return 'Compounding Calculator';
+    return 'Data Aset';
   }
 
   function toggleAppMenu() {
@@ -76,10 +129,251 @@
     return assets.filter((asset) => asset.category_id === categoryId);
   }
 
+  function formatIdr(value: number) {
+    return `IDR ${Math.round(value).toLocaleString('id-ID')}`;
+  }
+
   function getVisibleAssetsByCategory(categoryId: string) {
-    return getAssetsByCategory(categoryId).filter(
-      (asset) => asset.total_value > 0 || zeroValueAsset === 'show'
+    return getAssetsByCategory(categoryId)
+      .filter((asset) => asset.total_value > 0 || zeroValueAsset === 'show')
+      .sort((a, b) => Number(b.is_stale) - Number(a.is_stale));
+  }
+
+  function getVisibleCategories() {
+    if (zeroValueAsset === 'show') return assetCategories;
+    return assetCategories.filter((category) => {
+      const allAssets = getAssetsByCategory(category.id);
+      if (allAssets.length === 0) return true;
+      return getVisibleAssetsByCategory(category.id).length > 0;
+    });
+  }
+
+  let selectedCategoryId: string | null = null;
+  let excludedAssetIds: string[] = [];
+  let customFilterOpen = false;
+  let customChartGroupBy: 'asset' | 'category' = 'asset';
+  let fabOpen = false;
+
+  function getCategoryTotal(categoryId: string) {
+    return getVisibleAssetsByCategory(categoryId).reduce(
+      (sum, asset) => sum + (Number(asset.total_value) || 0),
+      0
     );
+  }
+
+  function syncSelectedCategory() {
+    const visible = getVisibleCategories();
+    if (visible.length === 0) {
+      selectedCategoryId = null;
+      return;
+    }
+    if (!visible.some((category) => category.id === selectedCategoryId)) {
+      selectedCategoryId = visible[0].id;
+    }
+  }
+
+  $: assetCategories, assets, zeroValueAsset, syncSelectedCategory();
+
+  $: selectedCategoryData = assetCategories.find((category) => category.id === selectedCategoryId) ?? null;
+
+  function toggleCustomFilter() {
+    customFilterOpen = !customFilterOpen;
+  }
+
+  function toggleExcludeAsset(assetId: string) {
+    const id = String(assetId);
+    excludedAssetIds = excludedAssetIds.includes(id)
+      ? excludedAssetIds.filter((item) => item !== id)
+      : [...excludedAssetIds, id];
+  }
+
+  function resetExcludedAssets() {
+    excludedAssetIds = [];
+  }
+
+  function selectCategory(categoryId: string) {
+    selectedCategoryId = categoryId;
+  }
+
+  function openAddCategory() {
+    fabOpen = false;
+    showAddCategoryModal = true;
+  }
+
+  function openAddAsset(categoryId?: string) {
+    fabOpen = false;
+    assetCategoryId = categoryId || selectedCategoryId || '';
+    showAddAssetModal = true;
+  }
+
+  function toggleFab() {
+    fabOpen = !fabOpen;
+  }
+
+  function getHistoriesByAsset(assetId: string) {
+    const id = String(assetId);
+    return assetHistory
+      .filter((history) => String(history.asset_id) === id)
+      .sort((a: any, b: any) => {
+        const dateA = Number(a.year) * 100 + Number(a.month);
+        const dateB = Number(b.year) * 100 + Number(b.month);
+        return dateB - dateA;
+      });
+  }
+
+  function getHistoryCutoffKey() {
+    const now = new Date();
+    const cutoff = new Date(now.getFullYear(), now.getMonth() - (HISTORY_VISIBLE_MONTHS - 1), 1);
+    return cutoff.getFullYear() * 100 + (cutoff.getMonth() + 1);
+  }
+
+  function getVisibleHistoriesByAsset(assetId: string) {
+    const cutoff = getHistoryCutoffKey();
+    return getHistoriesByAsset(assetId).filter(
+      (history) => Number(history.year) * 100 + Number(history.month) >= cutoff
+    );
+  }
+
+  function getHiddenHistoryCount(assetId: string) {
+    return Math.max(0, getHistoriesByAsset(assetId).length - getVisibleHistoriesByAsset(assetId).length);
+  }
+
+  function formatLastUpdate(asset: any) {
+    if (!asset?.last_update_year || !asset?.last_update_month) return 'Belum ada update';
+    return `${monthLabels[Number(asset.last_update_month) - 1]} ${asset.last_update_year}`;
+  }
+
+  function toggleHistory(assetId: string) {
+    const id = String(assetId);
+    expandedHistory = {
+      ...expandedHistory,
+      [id]: !expandedHistory[id]
+    };
+  }
+
+  function buildCompoundingSourceOptions(categoryId: string) {
+    if (categoryId === 'all') {
+      return [
+        {
+          id: 'total-assets',
+          label: `Total Aset (${formatIdr(totalAssets)})`,
+          value: totalAssets
+        },
+        {
+          id: 'net-worth',
+          label: `Net Worth (${formatIdr(netWorth)})`,
+          value: netWorth
+        }
+      ];
+    }
+
+    const category = getCategoryById(categoryId);
+    if (!category) return [];
+
+    const categoryAssets = getAssetsByCategory(categoryId)
+      .map((asset) => {
+        const value = Number(asset?.total_value) || 0;
+        return {
+          id: `asset:${String(asset.id)}`,
+          label: `${asset.name} (${formatIdr(value)})`,
+          value
+        };
+      })
+      .filter((item) => item.value > 0);
+    if (!categoryAssets.length) return [];
+
+    const categoryTotal = categoryAssets.reduce((sum, item) => sum + item.value, 0);
+    return [
+      {
+        id: `category-total:${categoryId}`,
+        label: `Total Kategori ${category.name} (${formatIdr(categoryTotal)})`,
+        value: categoryTotal
+      },
+      ...categoryAssets
+    ];
+  }
+
+  function applyCompoundingSource() {
+    const source = compoundingSourceOptions.find((item) => item.id === compoundingAssetSourceId);
+    if (!source) return;
+    compoundingInitialAmount = Math.max(0, Math.round(source.value));
+  }
+
+  function applyCategoryHistoryAverage() {
+    compoundingHistoryEstimateError = '';
+    compoundingHistoryEstimate = null;
+    compoundingEstimateCategoryId = '';
+
+    if (compoundingAssetSourceCategoryId === 'all') {
+      compoundingHistoryEstimateError = 'Pilih kategori spesifik dulu untuk hitung rata-rata.';
+      return;
+    }
+
+    const estimate = estimateCompoundingFromCategory({
+      categoryId: compoundingAssetSourceCategoryId,
+      assets,
+      history: assetHistory
+    });
+    if (!estimate) {
+      compoundingHistoryEstimateError = 'Data riwayat kategori belum cukup untuk hitung rata-rata.';
+      return;
+    }
+
+    compoundingMonthlyContribution = estimate.monthlyContribution;
+    compoundingAnnualRate = estimate.annualRate;
+    compoundingHistoryEstimate = estimate;
+    compoundingEstimateCategoryId = compoundingAssetSourceCategoryId;
+  }
+
+  function calculateCompoundingProjection() {
+    const initial = Math.max(0, Number(compoundingInitialAmount) || 0);
+    const monthly = Math.max(0, Number(compoundingMonthlyContribution) || 0);
+    const annualRate = Math.max(0, Number(compoundingAnnualRate) || 0);
+    const years = Math.max(1, Math.min(60, Math.floor(Number(compoundingYears) || 1)));
+    const compPerYear = Math.max(1, Math.floor(Number(compoundingPerYear) || 12));
+
+    const monthlyRate = Math.pow(1 + annualRate / 100 / compPerYear, compPerYear / 12) - 1;
+    const months = years * 12;
+
+    let balance = initial;
+    let contribution = initial;
+    const points: CompoundingPoint[] = [{ month: 0, balance, contribution, interest: 0 }];
+
+    for (let month = 1; month <= months; month++) {
+      balance *= 1 + monthlyRate;
+      balance += monthly;
+      contribution += monthly;
+      points.push({
+        month,
+        balance,
+        contribution,
+        interest: Math.max(0, balance - contribution)
+      });
+    }
+
+    compoundingGrowthPoints = points;
+    compoundingFinalBalance = balance;
+    compoundingTotalContribution = contribution;
+    compoundingTotalInterest = Math.max(0, balance - contribution);
+  }
+
+  $: compoundingInitialAmount, compoundingMonthlyContribution, compoundingAnnualRate, compoundingYears, compoundingPerYear, calculateCompoundingProjection();
+
+  function refreshDerivedData() {
+    calculateTotalValueAssetHistory();
+    rearrangeAssetHistory();
+    refreshChartData();
+  }
+
+  function refreshChartData() {
+    dataChart = buildCarryForwardChartData({
+      assets,
+      categories: assetCategories,
+      history: assetHistory,
+      startYear: Number(startYear) || 0,
+      endYear: Number(endYear) || 0,
+      categoryId: selectedChartCategoryId || 'all'
+    });
   }
 
   $: totalAssets = assets.reduce((sum, asset) => {
@@ -95,6 +389,17 @@
   }, 0);
 
   $: netWorth = totalAssets - totalLiabilities;
+  $: compoundingSourceOptions = buildCompoundingSourceOptions(compoundingAssetSourceCategoryId);
+  $: if (!compoundingSourceOptions.some((item) => item.id === compoundingAssetSourceId)) {
+    compoundingAssetSourceId = compoundingSourceOptions[0]?.id || '';
+  }
+  $: if (
+    compoundingAssetSourceCategoryId !== compoundingEstimateCategoryId &&
+    (compoundingHistoryEstimate || compoundingHistoryEstimateError)
+  ) {
+    compoundingHistoryEstimate = null;
+    compoundingHistoryEstimateError = '';
+  }
 
   let newHistory: any = {
     year: new Date().getFullYear(),
@@ -168,14 +473,15 @@
         const assetHistoryData = assetHistoryRes.data;
         assetHistory = assetHistoryData;
 
-        calculateTotalValueAssetHistory();
+        dashboardCommands.set({
+          addCategory: () => { showAddCategoryModal = true; },
+          addAsset: () => {
+            assetCategoryId = selectedCategoryId || '';
+            showAddAssetModal = true;
+          }
+        });
 
-        // Get data chart
-        const dataChartRes = await getDataChart(Number(startYear), Number(endYear));
-        if (dataChartRes.status !== 200) {
-          throw new Error('Failed to fetch data chart');
-        }
-        dataChart = [...dataChartRes.data];
+        refreshDerivedData();
 
       } catch (err) {
         console.error('Failed to load data:', err);
@@ -198,26 +504,7 @@
   }
 
   function calculateTotalValueAssetHistory() {
-    // Calculate total value for each asset
-    assets = assets.map((asset) => {
-      const histories = assetHistory
-        .filter((history: any) => history.asset_id === asset.id)
-        .sort((a: any, b: any) => {
-          const dateA = Number(a.year) * 100 + Number(a.month);
-          const dateB = Number(b.year) * 100 + Number(b.month);
-          if (dateA !== dateB) return dateA - dateB;
-          if (a.id && b.id) return a.id.localeCompare(b.id);
-          return 0;
-        });
-
-      const lastHistory = histories[histories.length - 1];
-
-      // Kembalikan objek asset baru dengan properti total_value
-      return {
-        ...asset, // Salin semua properti asset yang sudah ada
-        total_value: lastHistory ? Number(lastHistory.value_in_currency) : 0,
-      };
-    });
+    assets = applyCurrentSnapshots(assets, assetHistory);
   }
 
   function handleOnTypeInputNumber() {
@@ -260,32 +547,8 @@
     handleOnTypeInputNumber();
   }
 
-  async function handleFilterChart() {
-    const { user } = await getCurrentUser();
-    if (!user) {
-      goto('/login');
-      return;
-    }
-
-    try {
-      if(selectedChartCategoryId === 'all') {
-        const res = await getDataChart(Number(startYear), Number(endYear));
-        if (Math.floor(res.status / 100) !== 2) {
-          throw new Error('Failed to fetch data chart');
-        }
-        dataChart = [];
-        dataChart = [...res.data];
-      } else {
-        const res = await getDataChartByCategory(selectedChartCategoryId, Number(startYear), Number(endYear));
-        if (Math.floor(res.status / 100) !== 2) {
-          throw new Error('Failed to fetch data chart by category');
-        }
-        dataChart = [...res.data];
-      }
-
-    } catch (err) {
-      console.error('Failed to fetch data chart by category:', err);
-    }
+  function handleFilterChart() {
+    refreshChartData();
   }
 
   async function handleAddCategory() {
@@ -315,6 +578,7 @@
       categoryName = '';
       categoryDescription = '';
       assetCategories = [...assetCategories, res.data[0]];
+      if (res.data[0]?.id) selectedCategoryId = res.data[0].id;
 
     } catch (err) {
       console.error('Failed to add category:', err);
@@ -322,6 +586,8 @@
   }
 
   async function handleDeleteCategory(categoryId: string) {
+    if (deletingCategoryId) return;
+
     const confirmed = confirm('Are you sure you want to delete this category?');
     if (!confirmed) {
       return;
@@ -333,15 +599,15 @@
       return;
     }
 
+    deletingCategoryId = String(categoryId);
     try {
       const { access_token } = await getAccessToken(user.id);
       if (!access_token) {
         throw new Error('Failed to get access token');
       }
 
-      let res;
       try {
-        res = await deleteAssetCategory(access_token, categoryId);
+        await deleteAssetCategory(access_token, categoryId);
       } catch (error) {
         // Best practice: safely check error type and property
         if (error && typeof error === 'object' && 'status' in error && error.status === 409) {
@@ -356,6 +622,8 @@
       assetCategories = assetCategories.filter((category: any) => category.id !== categoryId);
     } catch (err) {
       console.error('Failed to delete category:', err);
+    } finally {
+      deletingCategoryId = '';
     }
   }
 
@@ -426,8 +694,7 @@
       }
 
       assets = [...assets, res.data[0]];
-      calculateTotalValueAssetHistory();
-      rearrangeAssetHistory();
+      refreshDerivedData();
 
     } catch (err) {
       console.error('Failed to add asset:', err);
@@ -435,6 +702,8 @@
   }
 
   async function handleDeleteAsset(assetId: string) {
+    if (deletingAssetId) return;
+
     const confirmed = confirm('Are you sure you want to delete this asset?');
     if (!confirmed) {
       return;
@@ -446,6 +715,7 @@
       return;
     }
 
+    deletingAssetId = String(assetId);
     try {
       const { access_token } = await getAccessToken(user.id);
       if (!access_token) {
@@ -458,11 +728,12 @@
       }
 
       assets = assets.filter((asset: any) => asset.id !== assetId);
-      calculateTotalValueAssetHistory();
-      rearrangeAssetHistory();
+      refreshDerivedData();
 
     } catch (err) {
       console.error('Failed to delete asset:', err);
+    } finally {
+      deletingAssetId = '';
     }
   }
 
@@ -530,8 +801,7 @@
           }
 
         assetHistory = [...assetHistory, res.data[0]];
-        calculateTotalValueAssetHistory();
-        rearrangeAssetHistory();
+        refreshDerivedData();
 
     } catch (err) {
       console.error('Failed to add asset history:', err);
@@ -540,12 +810,15 @@
   }
 
   async function handleDeleteAssetHistory(assetHistoryId: string) {
+    if (deletingHistoryId) return;
+
     const { user } = await getCurrentUser();
     if (!user) {
       goto('/login');
       return;
     }
 
+    deletingHistoryId = String(assetHistoryId);
     try {
       const { access_token } = await getAccessToken(user.id);
       if (!access_token) {
@@ -558,24 +831,16 @@
       }
 
       assetHistory = assetHistory.filter((history) => history.id !== assetHistoryId);
-      calculateTotalValueAssetHistory();
-      rearrangeAssetHistory();
+      refreshDerivedData();
 
     } catch (err) {
       console.error('Failed to delete asset history:', err);
       alert('Failed to delete asset history');
+    } finally {
+      deletingHistoryId = '';
     }
   }
 
-  // Make sure this is only once in your module context (put at top if not)
-  // For this snippet's context, assume this addition:
-
-  function toggleCategoryCollapse(categoryId: string) {
-    expandedCategories = {
-      ...expandedCategories,
-      [categoryId]: !expandedCategories[categoryId]
-    };
-  }
 </script>
 
 <svelte:head>
@@ -593,8 +858,8 @@
 <div class="dashboard-shell">
   <section class="view-header">
     <div class="view-header__text">
-      <p class="view-eyebrow">{activeView === 'statistics' ? 'Ringkasan' : 'Portfolio'}</p>
-      <h1 class="view-title">{activeView === 'statistics' ? 'Statistik' : 'Data Aset'}</h1>
+      <p class="view-eyebrow">{getViewEyebrow(activeView)}</p>
+      <h1 class="view-title">{getViewTitle(activeView)}</h1>
     </div>
     {#if activeView === 'data'}
       <div class="view-header__actions">
@@ -649,184 +914,429 @@
             {/each}
           </select>
         </div>
+        <select class="input" bind:value={chartGroupBy} aria-label="Grouping chart">
+          <option value="mom">Month to Month (MoM)</option>
+          <option value="yoy">Year over Year (YoY)</option>
+        </select>
       </div>
     </section>
 
     {#if dataChart.length > 0}
-      <section class="chart-card">
-        <h2 class="chart-title">Pertumbuhan Aset</h2>
-        <div class="chart-body">
-          <AssetGrowthChart assetHistory={dataChart} />
-        </div>
-      </section>
-      {#if selectedChartCategoryId !== 'all'}
-        <section class="chart-card">
-          <h2 class="chart-title">Nilai Aset</h2>
+      <div class="chart-grid">
+        <section class="chart-card chart-card--wide">
+          <h2 class="chart-title">Pertumbuhan Aset {chartGroupBy === 'yoy' ? '(YoY)' : '(MoM)'}</h2>
           <div class="chart-body">
-            <AssetValueChart assetHistory={dataChart} />
+            <AssetGrowthChart assetHistory={dataChart} groupBy={chartGroupBy} />
           </div>
         </section>
-      {/if}
-      {#if selectedChartCategoryId === 'all'}
-        <section class="chart-card">
-          <h2 class="chart-title">Alokasi Aset</h2>
-          <div class="chart-body">
-            <AssetAllocationPie assets={assets} assetCategories={assetCategories} />
+        {#if selectedChartCategoryId !== 'all'}
+          <section class="chart-card chart-card--wide">
+            <h2 class="chart-title">Nilai Aset {chartGroupBy === 'yoy' ? '(YoY)' : '(MoM)'}</h2>
+            <div class="chart-body">
+              <AssetValueChart assetHistory={dataChart} groupBy={chartGroupBy} />
+            </div>
+          </section>
+        {/if}
+        {#if selectedChartCategoryId === 'all'}
+          <div class="alloc-row">
+            <section class="chart-card">
+              <h2 class="chart-title">Alokasi Aset</h2>
+              <div class="chart-body chart-body--donut">
+                <AssetAllocationPie assets={assets} assetCategories={assetCategories} />
+              </div>
+            </section>
+            <section class="chart-card">
+              <h2 class="chart-title">Alokasi Tanpa Hutang</h2>
+              <div class="chart-body chart-body--donut">
+                <AssetAllocationDoughnutExLiability assets={assets} assetCategories={assetCategories} />
+              </div>
+            </section>
+            <section class="chart-card">
+              <h2 class="chart-title">Hutang vs Non-Hutang</h2>
+              <div class="chart-body chart-body--donut">
+                <AssetAllocationPieLiabilityvsNon assets={assets} assetCategories={assetCategories} />
+              </div>
+            </section>
           </div>
-        </section>
-        <section class="chart-card">
-          <h2 class="chart-title">Alokasi Tanpa Hutang</h2>
-          <div class="chart-body">
-            <AssetAllocationDoughnutExLiability assets={assets} assetCategories={assetCategories} />
-          </div>
-        </section>
-        <section class="chart-card">
-          <h2 class="chart-title">Hutang vs Non-Hutang</h2>
-          <div class="chart-body">
-            <AssetAllocationPieLiabilityvsNon assets={assets} assetCategories={assetCategories} />
-          </div>
-        </section>
-      {/if}
+        {/if}
+      </div>
     {:else if selectedChartCategoryId !== 'all'}
       <section class="empty-state">
         <Icon icon="mdi:chart-line-variant" width="40" height="40" />
         <p>Belum ada data chart. Pilih kategori atau rentang tahun lain.</p>
       </section>
     {/if}
+
+    <section class="chart-card chart-card--wide custom-chart">
+      <div class="custom-chart__header">
+        <div>
+          <h2 class="chart-title">Chart Kustom</h2>
+          <p class="custom-chart__hint">Tidak terpengaruh filter kategori/tahun di atas. Hover irisan untuk lihat detail.</p>
+        </div>
+        <div class="custom-chart__actions">
+          <select class="input input-compact" bind:value={customChartGroupBy} aria-label="Grouping chart kustom">
+            <option value="asset">Per Aset</option>
+            <option value="category">Per Kategori</option>
+          </select>
+          <button type="button" class="custom-chart__toggle" on:click={toggleCustomFilter}>
+            <Icon icon={customFilterOpen ? 'mdi:chevron-up' : 'mdi:filter-variant'} width="16" height="16" />
+            Filter
+            {#if excludedAssetIds.length > 0}
+              ({excludedAssetIds.length})
+            {/if}
+          </button>
+          {#if excludedAssetIds.length > 0}
+            <button type="button" class="custom-chart__reset" on:click={resetExcludedAssets}>Reset</button>
+          {/if}
+        </div>
+      </div>
+      {#if customFilterOpen}
+        <div class="exclude-list">
+          {#each assetCategories as category (category.id)}
+            {@const categoryAssets = getAssetsByCategory(category.id)}
+            {#if categoryAssets.length > 0}
+              <div class="exclude-group">
+                <p class="exclude-group__name">{category.name}</p>
+                <div class="exclude-chips">
+                  {#each categoryAssets as asset (asset.id)}
+                    <label class="exclude-chip" class:exclude-chip--on={excludedAssetIds.includes(String(asset.id))}>
+                      <input
+                        type="checkbox"
+                        checked={excludedAssetIds.includes(String(asset.id))}
+                        on:change={() => toggleExcludeAsset(asset.id)}
+                      />
+                      {asset.name}
+                    </label>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+      <div class="chart-body chart-body--donut">
+        {#key `${customChartGroupBy}|${excludedAssetIds.join('|')}`}
+          <AssetCustomDonut
+            assets={assets}
+            assetCategories={assetCategories}
+            excludeAssetIds={excludedAssetIds}
+            groupBy={customChartGroupBy}
+          />
+        {/key}
+      </div>
+    </section>
+  {/if}
+
+  {#if activeView === 'compounding'}
+    <section class="compounding-grid">
+      <div class="compounding-left-stack">
+        <article class="chart-card compounding-form-card">
+          <h2 class="chart-title">Input Simulasi</h2>
+          <div class="compounding-form-grid">
+            <label class="compounding-field">
+              Modal Awal (IDR)
+              <input class="input" type="number" min="0" step="100000" bind:value={compoundingInitialAmount} />
+            </label>
+            <label class="compounding-field">
+              Setoran Bulanan (IDR)
+              <input class="input" type="number" min="0" step="100000" bind:value={compoundingMonthlyContribution} />
+            </label>
+            <label class="compounding-field">
+              Bunga Tahunan (%)
+              <input class="input" type="number" min="0" step="0.1" bind:value={compoundingAnnualRate} />
+            </label>
+            <label class="compounding-field">
+              Jangka Waktu (Tahun)
+              <input class="input" type="number" min="1" max="60" step="1" bind:value={compoundingYears} />
+            </label>
+            <label class="compounding-field">
+              Frekuensi Compounding / Tahun
+              <select class="input" bind:value={compoundingPerYear}>
+                <option value={1}>1x (Tahunan)</option>
+                <option value={2}>2x (Semester)</option>
+                <option value={4}>4x (Kuartal)</option>
+                <option value={12}>12x (Bulanan)</option>
+                <option value={365}>365x (Harian)</option>
+              </select>
+            </label>
+          </div>
+          <p class="compounding-note">
+            Simulasi asumsi setoran dilakukan di akhir bulan, lalu di-compound otomatis tiap bulan.
+          </p>
+        </article>
+
+        <article class="chart-card compounding-source-card">
+          <h2 class="chart-title">Isi Modal Awal dari Data Aset</h2>
+          <div class="compounding-source-grid">
+            <label class="compounding-field">
+              Filter Kategori
+              <select class="input" bind:value={compoundingAssetSourceCategoryId}>
+                <option value="all">Ringkasan Global</option>
+                {#each assetCategories as category}
+                  <option value={category.id}>{category.name}</option>
+                {/each}
+              </select>
+            </label>
+
+            <label class="compounding-field">
+              List Aset / Total Kategori
+              <div class="compounding-source-row">
+                <select class="input" bind:value={compoundingAssetSourceId} disabled={compoundingSourceOptions.length === 0}>
+                  {#if compoundingSourceOptions.length === 0}
+                    <option value="">Belum ada aset di kategori ini</option>
+                  {:else}
+                    {#each compoundingSourceOptions as source}
+                      <option value={source.id}>{source.label}</option>
+                    {/each}
+                  {/if}
+                </select>
+                <button type="button" class="compounding-source-btn" on:click={applyCompoundingSource} disabled={compoundingSourceOptions.length === 0}>
+                  Gunakan
+                </button>
+              </div>
+            </label>
+          </div>
+
+          <div class="compounding-average">
+            <button
+              type="button"
+              class="compounding-source-btn compounding-source-btn--primary"
+              on:click={applyCategoryHistoryAverage}
+            >
+              Hitung Rata-rata Setoran & Bunga
+            </button>
+
+            {#if compoundingHistoryEstimateError}
+              <p class="compounding-average__error">{compoundingHistoryEstimateError}</p>
+            {/if}
+
+            {#if compoundingHistoryEstimate}
+              <div class="compounding-average__result">
+                <p>Rata-rata Setoran Bulanan: <strong>{formatIdr(compoundingHistoryEstimate.monthlyContribution)}</strong></p>
+                <p>Rata-rata Bunga Tahunan: <strong>{compoundingHistoryEstimate.annualRate}%</strong></p>
+                <p class="compounding-average__hint">
+                  Berdasarkan {compoundingHistoryEstimate.sampleMonths} bulan riwayat aktual
+                  {compoundingHistoryEstimate.method === 'price'
+                    ? ' (estimasi dari perubahan harga unit).'
+                    : ' (estimasi dari perubahan saldo kategori).'}
+                </p>
+              </div>
+            {/if}
+          </div>
+        </article>
+      </div>
+
+      <article class="chart-card compounding-result-card">
+        <h2 class="chart-title">Hasil Proyeksi</h2>
+        <section class="compounding-summary-grid">
+          <article class="summary-card summary-card--primary">
+            <span class="summary-label">Nilai Akhir</span>
+            <strong class="summary-value">IDR {Math.round(compoundingFinalBalance).toLocaleString('id-ID')}</strong>
+          </article>
+          <article class="summary-card">
+            <span class="summary-label">Total Setoran</span>
+            <strong class="summary-value">IDR {Math.round(compoundingTotalContribution).toLocaleString('id-ID')}</strong>
+          </article>
+          <article class="summary-card">
+            <span class="summary-label">Bunga Terkumpul</span>
+            <strong class="summary-value">IDR {Math.round(compoundingTotalInterest).toLocaleString('id-ID')}</strong>
+          </article>
+        </section>
+        <div class="compounding-chart-body">
+          <CompoundingGrowthChart points={compoundingGrowthPoints} />
+        </div>
+      </article>
+    </section>
   {/if}
 
   {#if activeView === 'data'}
-    {#if assetCategories.length > 0}
-      {#each assetCategories as category (category.id)}
-        {@const categoryAssets = getVisibleAssetsByCategory(category.id)}
-        <article class="category-card">
-          <header class="category-header">
+    {#if getVisibleCategories().length > 0}
+      <div class="data-split">
+        <aside class="category-pane">
+          {#each getVisibleCategories() as category (category.id)}
             <button
               type="button"
-              class="category-toggle"
-              aria-label={expandedCategories[category.id] ? 'Tutup kategori' : 'Buka kategori'}
-              on:click={() => toggleCategoryCollapse(category.id)}
+              class="category-item"
+              class:category-item--active={selectedCategoryId === category.id}
+              on:click={() => selectCategory(category.id)}
             >
-              <Icon icon={expandedCategories[category.id] ? 'mdi:chevron-up' : 'mdi:chevron-down'} width="22" height="22" />
-            </button>
-            <div class="category-meta">
-              <button
-                type="button"
-                class="category-name-btn"
-                on:click={() => {
-                  showUpdateCategoryModal = true;
-                  selectedCategory = category;
-                }}
-              >
-                {category.name}
+              <span class="category-item__row">
+                <span class="category-item__name">{category.name}</span>
                 {#if category.is_liability}
                   <span class="badge badge--danger">Hutang</span>
                 {/if}
-                <Icon icon="mdi:pencil-outline" width="16" height="16" />
-              </button>
-              {#if category.description}
-                <p class="category-desc">{category.description}</p>
-              {/if}
-            </div>
-            <div class="category-actions">
-              <button
-                type="button"
-                class="icon-btn icon-btn--primary"
-                title="Tambah Aset"
-                on:click={() => {
-                  showAddAssetModal = true;
-                  assetCategoryId = category.id;
-                }}
-              >
-                <Icon icon="mdi:plus" width="20" height="20" />
-              </button>
-              {#if getAssetsByCategory(category.id).length === 0}
-                <button
-                  type="button"
-                  class="icon-btn icon-btn--danger"
-                  title="Hapus Kategori"
-                  on:click={() => handleDeleteCategory(category.id)}
-                >
-                  <Icon icon="mdi:trash-can-outline" width="18" height="18" />
-                </button>
-              {/if}
-            </div>
-          </header>
-          {#if expandedCategories[category.id]}
-            <div class="card-scroll">
-            {#if categoryAssets.length > 0}
-              {#each categoryAssets as asset (asset.id)}
-                <section class="asset-card">
-                  <div class="asset-header">
-                    <div>
-                      <h3 class="asset-name">{asset.name}</h3>
-                      {#if asset.description}
-                        <p class="asset-desc">{asset.description}</p>
-                      {/if}
-                      {#if asset.depreciation_rate}
-                        <p class="asset-depreciation">Depresiasi: {asset.depreciation_rate}% / bulan</p>
-                      {/if}
-                    </div>
-                    <p class="asset-value">{asset.currency} {Number(asset.total_value).toLocaleString('id-ID')}</p>
-                  </div>
-                  <div class="history-list">
-                    <div class="history-scroll">
-                      {#each assetHistory.filter((history) => history.asset_id === asset.id) as history (history.id)}
-                      <div class="history-item">
-                        <div class="history-main">
-                          <span class="history-date">{monthLabels[Number(history.month) - 1]} {history.year}</span>
-                          <span class="history-amount">{Number(history.value_in_currency).toLocaleString('id-ID')}</span>
-                        </div>
-                        <div class="history-sub">
-                          <span>Qty: {history.value}</span>
-                          {#if history.note}
-                            <span class="history-note">{history.note}</span>
-                          {/if}
-                        </div>
-                        <button
-                          type="button"
-                          class="history-delete"
-                          title="Hapus riwayat"
-                          on:click={() => handleDeleteAssetHistory(history.id)}
-                        >
-                          <Icon icon="mdi:trash-can-outline" width="16" height="16" />
-                        </button>
-                      </div>
-                    {:else}
-                      <button type="button" class="history-empty" on:click={() => handleDeleteAsset(asset.id)}>
-                        <Icon icon="mdi:trash-can-outline" width="16" height="16" />
-                        Hapus aset (belum ada riwayat)
-                      </button>
-                    {/each}
-                    </div>
+              </span>
+              <span class="category-item__total">{getCategoryTotal(category.id).toLocaleString('id-ID')}</span>
+            </button>
+          {/each}
+        </aside>
+        <div class="asset-pane">
+          {#if selectedCategoryData}
+            {@const category = selectedCategoryData}
+            {@const categoryAssets = getVisibleAssetsByCategory(category.id)}
+            <article class="category-card">
+              <header class="category-header">
+                <div class="category-meta">
+                  <button
+                    type="button"
+                    class="category-name-btn"
+                    on:click={() => {
+                      showUpdateCategoryModal = true;
+                      selectedCategory = category;
+                    }}
+                  >
+                    {category.name}
+                    {#if category.is_liability}
+                      <span class="badge badge--danger">Hutang</span>
+                    {/if}
+                    <Icon icon="mdi:pencil-outline" width="16" height="16" />
+                  </button>
+                  {#if category.description}
+                    <p class="category-desc">{category.description}</p>
+                  {/if}
+                </div>
+                <div class="category-actions">
+                  <button
+                    type="button"
+                    class="icon-btn icon-btn--primary"
+                    title="Tambah Aset"
+                    on:click={() => openAddAsset(category.id)}
+                  >
+                    <Icon icon="mdi:plus" width="20" height="20" />
+                  </button>
+                  {#if getAssetsByCategory(category.id).length === 0}
                     <button
                       type="button"
-                      class="history-add"
-                      on:click={() => {
-                        showAddAssetHistoryModal = true;
-                        selectedAsset = asset;
-                        checkDepreciationRate(asset);
-                      }}
+                      class="icon-btn icon-btn--danger"
+                      title={deletingCategoryId === String(category.id) ? 'Menghapus...' : 'Hapus Kategori'}
+                      disabled={!!deletingCategoryId}
+                      aria-busy={deletingCategoryId === String(category.id)}
+                      on:click={() => handleDeleteCategory(category.id)}
                     >
-                      <Icon icon="mdi:plus" width="18" height="18" />
-                      Tambah riwayat
+                      {#if deletingCategoryId === String(category.id)}
+                        <span class="btn-spinner btn-spinner--sm" aria-hidden="true"></span>
+                      {:else}
+                        <Icon icon="mdi:trash-can-outline" width="18" height="18" />
+                      {/if}
                     </button>
-                  </div>
-                </section>
-              {/each}
-            {:else if getAssetsByCategory(category.id).length === 0}
-              <p class="category-empty">Belum ada aset di kategori ini.</p>
-            {:else}
-              <p class="category-empty">Semua aset disembunyikan (nilai 0).</p>
-            {/if}
-            </div>
+                  {/if}
+                </div>
+              </header>
+              <div class="card-scroll">
+                {#if categoryAssets.length > 0}
+                  {#each categoryAssets as asset (asset.id)}
+                    <section class="asset-card">
+                      <div class="asset-header">
+                        <div>
+                          <h3 class="asset-name">{asset.name}</h3>
+                          {#if asset.description}
+                            <p class="asset-desc">{asset.description}</p>
+                          {/if}
+                          {#if asset.depreciation_rate}
+                            <p class="asset-depreciation">Depresiasi: {asset.depreciation_rate}% / bulan</p>
+                          {/if}
+                        </div>
+                        <p class="asset-value">{asset.currency} {Number(asset.total_value).toLocaleString('id-ID')}</p>
+                      </div>
+                      <div class="asset-status">
+                        <span class="update-chip" class:update-chip--stale={asset.is_stale}>
+                          {asset.is_stale ? 'Belum update bulan ini' : 'Sudah update'}
+                        </span>
+                        <span class="update-meta">Terakhir update: {formatLastUpdate(asset)}</span>
+                      </div>
+                      <div class="history-list">
+                        {#if getHistoriesByAsset(asset.id).length > 0}
+                          <button type="button" class="history-toggle" on:click={() => toggleHistory(asset.id)}>
+                            <span>Riwayat ({getHistoriesByAsset(asset.id).length})</span>
+                            <Icon icon={expandedHistory[String(asset.id)] ? 'mdi:chevron-up' : 'mdi:chevron-down'} width="18" height="18" />
+                          </button>
+                          {#if expandedHistory[String(asset.id)]}
+                            <div class="history-scroll">
+                              {#each getVisibleHistoriesByAsset(asset.id) as history (history.id)}
+                                <div class="history-item">
+                                  <div class="history-main">
+                                    <span class="history-date">{monthLabels[Number(history.month) - 1]} {history.year}</span>
+                                    <span class="history-amount">{Number(history.value_in_currency).toLocaleString('id-ID')}</span>
+                                  </div>
+                                  <div class="history-sub">
+                                    <span>Qty: {history.value}</span>
+                                    {#if history.note}
+                                      <span class="history-note">{history.note}</span>
+                                    {/if}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    class="history-delete"
+                                    title={deletingHistoryId === String(history.id) ? 'Menghapus...' : 'Hapus riwayat'}
+                                    disabled={!!deletingHistoryId}
+                                    aria-busy={deletingHistoryId === String(history.id)}
+                                    on:click={() => handleDeleteAssetHistory(history.id)}
+                                  >
+                                    {#if deletingHistoryId === String(history.id)}
+                                      <span class="btn-spinner btn-spinner--sm" aria-hidden="true"></span>
+                                    {:else}
+                                      <Icon icon="mdi:trash-can-outline" width="16" height="16" />
+                                    {/if}
+                                  </button>
+                                </div>
+                              {/each}
+                              {#if getHiddenHistoryCount(asset.id) > 0}
+                                <p class="history-more-hint">
+                                  Menampilkan {HISTORY_VISIBLE_MONTHS} bulan terakhir.
+                                  Riwayat lebih lama bisa dicek di modul Statistik.
+                                </p>
+                              {/if}
+                            </div>
+                          {/if}
+                        {:else}
+                          <button
+                            type="button"
+                            class="history-empty"
+                            disabled={!!deletingAssetId}
+                            aria-busy={deletingAssetId === String(asset.id)}
+                            on:click={() => handleDeleteAsset(asset.id)}
+                          >
+                            {#if deletingAssetId === String(asset.id)}
+                              <span class="btn-spinner btn-spinner--sm" aria-hidden="true"></span>
+                              Menghapus aset...
+                            {:else}
+                              <Icon icon="mdi:trash-can-outline" width="16" height="16" />
+                              Hapus aset (belum ada riwayat)
+                            {/if}
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          class="history-add"
+                          on:click={() => {
+                            showAddAssetHistoryModal = true;
+                            selectedAsset = asset;
+                            checkDepreciationRate(asset);
+                          }}
+                        >
+                          <Icon icon="mdi:plus" width="18" height="18" />
+                          Tambah riwayat
+                        </button>
+                      </div>
+                    </section>
+                  {/each}
+                {:else}
+                  <p class="category-empty">Belum ada aset di kategori ini.</p>
+                {/if}
+              </div>
+            </article>
           {/if}
-        </article>
-      {/each}
+        </div>
+      </div>
+
     {:else}
       <section class="empty-state">
         <Icon icon="mdi:folder-open-outline" width="40" height="40" />
-        <p>Belum ada kategori. Tambahkan kategori pertama Anda.</p>
+        <p>
+          {assetCategories.length > 0
+            ? 'Semua kategori disembunyikan karena nilainya 0.'
+            : 'Belum ada kategori. Tambahkan kategori pertama Anda.'}
+        </p>
       </section>
     {/if}
     <button type="button" class="add-category-btn" on:click={() => { showAddCategoryModal = true; }}>
@@ -854,6 +1364,10 @@
             <span class="app-menu-icon app-menu-icon--violet"><Icon icon="mdi:chart-areaspline" width="24" height="24" /></span>
             <span>Statistik</span>
           </button>
+          <button type="button" class="app-menu-item" class:app-menu-item--active={activeView === 'compounding'} on:click={() => setActiveView('compounding')}>
+            <span class="app-menu-icon app-menu-icon--indigo"><Icon icon="mdi:chart-bell-curve-cumulative" width="24" height="24" /></span>
+            <span>Compounding</span>
+          </button>
           <button type="button" class="app-menu-item" on:click={() => { closeAppMenu(); showAddCategoryModal = true; }}>
             <span class="app-menu-icon app-menu-icon--green"><Icon icon="mdi:folder-plus-outline" width="24" height="24" /></span>
             <span>Kategori</span>
@@ -879,6 +1393,35 @@
       </button>
     </div>
   </nav>
+
+  <div class="fab-root">
+    {#if fabOpen}
+      <div class="fab-menu">
+        <button type="button" class="fab-action" on:click={openAddCategory}>
+          <span>Tambah Kategori</span>
+          <span class="fab-action__icon fab-action__icon--green">
+            <Icon icon="mdi:folder-plus-outline" width="20" height="20" />
+          </span>
+        </button>
+        <button type="button" class="fab-action" on:click={() => openAddAsset()}>
+          <span>Tambah Aset</span>
+          <span class="fab-action__icon fab-action__icon--blue">
+            <Icon icon="mdi:plus-box-outline" width="20" height="20" />
+          </span>
+        </button>
+      </div>
+    {/if}
+    <button
+      type="button"
+      class="fab-main"
+      class:fab-main--open={fabOpen}
+      aria-label="Aksi cepat"
+      aria-expanded={fabOpen}
+      on:click={toggleFab}
+    >
+      <Icon icon={fabOpen ? 'mdi:close' : 'mdi:plus'} width="26" height="26" />
+    </button>
+  </div>
 </div>
 {/if}
 
@@ -1157,6 +1700,197 @@
     box-sizing: border-box;
   }
 
+  .chart-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .alloc-row {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 1rem;
+  }
+
+  .data-split {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.85rem;
+    align-items: start;
+    width: 100%;
+  }
+
+  .category-pane {
+    background: #fff;
+    border: 1px solid #e8eef6;
+    border-radius: 1rem;
+    padding: 0.5rem;
+    min-width: 0;
+  }
+
+  .category-item {
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: #475569;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.12rem;
+    padding: 0.7rem 0.8rem;
+    border-radius: 0.8rem;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .category-item:hover {
+    background: #f8fafc;
+  }
+
+  .category-item--active {
+    background: #eff6ff;
+    color: #1d4ed8;
+  }
+
+  .category-item__row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    width: 100%;
+  }
+
+  .category-item__name {
+    font-size: 0.88rem;
+    font-weight: 600;
+  }
+
+  .category-item__total {
+    font-size: 0.75rem;
+    color: #64748b;
+  }
+
+  .category-item--active .category-item__total {
+    color: #3b82f6;
+  }
+
+  .asset-pane {
+    min-width: 0;
+  }
+
+  .asset-pane .category-card {
+    margin: 0;
+  }
+
+  .custom-chart {
+    margin-top: 0.25rem;
+  }
+
+  .custom-chart__header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.75rem;
+    margin-bottom: 0.85rem;
+  }
+
+  .custom-chart__hint {
+    margin: 0.25rem 0 0;
+    font-size: 0.78rem;
+    color: #64748b;
+    line-height: 1.4;
+  }
+
+  .custom-chart__actions {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-shrink: 0;
+  }
+
+  .custom-chart__toggle {
+    border: 1px solid #dbe3ef;
+    background: #fff;
+    color: #334155;
+    border-radius: 999px;
+    padding: 0.35rem 0.75rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+  }
+
+  .custom-chart__toggle:hover,
+  .custom-chart__reset:hover {
+    background: #f8fafc;
+  }
+
+  .custom-chart__reset {
+    border: 1px solid #dbe3ef;
+    background: #fff;
+    color: #334155;
+    border-radius: 999px;
+    padding: 0.35rem 0.75rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .exclude-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+    max-height: 12rem;
+    overflow: auto;
+    margin-bottom: 0.9rem;
+    padding: 0.7rem 0.8rem;
+    background: #f8fafc;
+    border: 1px solid #e8eef6;
+    border-radius: 0.85rem;
+  }
+
+  .exclude-group__name {
+    margin: 0 0 0.35rem;
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #94a3b8;
+  }
+
+  .exclude-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .exclude-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #475569;
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 999px;
+    padding: 0.28rem 0.65rem;
+    cursor: pointer;
+  }
+
+  .exclude-chip input {
+    margin: 0;
+  }
+
+  .exclude-chip--on {
+    background: #fef2f2;
+    border-color: #fecaca;
+    color: #b91c1c;
+    text-decoration: line-through;
+  }
+
   .view-header {
     display: flex;
     flex-direction: column;
@@ -1210,6 +1944,134 @@
     gap: 0.65rem;
   }
 
+  .compounding-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .compounding-left-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .compounding-form-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.65rem;
+  }
+
+  .compounding-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #475569;
+  }
+
+  .compounding-note {
+    margin: 0.85rem 0 0;
+    color: #64748b;
+    font-size: 0.76rem;
+    line-height: 1.5;
+  }
+
+  .compounding-source-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.5rem;
+  }
+
+  .compounding-source-row {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 0.5rem;
+    align-items: center;
+  }
+
+  .compounding-source-btn {
+    border: 1px solid #dbe3ef;
+    background: #fff;
+    color: #334155;
+    border-radius: 0.7rem;
+    padding: 0.6rem 0.8rem;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .compounding-source-btn:hover {
+    background: #f8fafc;
+  }
+
+  .compounding-source-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .compounding-source-btn--primary {
+    background: linear-gradient(90deg, #4f8cff 0%, #2563eb 100%);
+    color: #fff;
+    border-color: transparent;
+  }
+
+  .compounding-source-btn--primary:hover {
+    background: linear-gradient(90deg, #2563eb 0%, #1d4ed8 100%);
+  }
+
+  .compounding-average {
+    margin-top: 0.85rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .compounding-average__error {
+    margin: 0;
+    font-size: 0.76rem;
+    color: #b91c1c;
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    border-radius: 0.6rem;
+    padding: 0.5rem 0.6rem;
+  }
+
+  .compounding-average__result {
+    border: 1px solid #e8eef6;
+    border-radius: 0.75rem;
+    background: #f8fafc;
+    padding: 0.65rem 0.75rem;
+  }
+
+  .compounding-average__result p {
+    margin: 0;
+    font-size: 0.78rem;
+    color: #334155;
+  }
+
+  .compounding-average__result p + p {
+    margin-top: 0.35rem;
+  }
+
+  .compounding-average__hint {
+    color: #64748b !important;
+    font-size: 0.72rem !important;
+  }
+
+  .compounding-summary-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.65rem;
+    margin-bottom: 0.8rem;
+  }
+
+  .compounding-chart-body {
+    width: 100%;
+  }
+
   .summary-card {
     background: #fff;
     border: 1px solid #e8eef6;
@@ -1219,7 +2081,7 @@
   }
 
   .summary-card--primary {
-    background: linear-gradient(135deg, #4f8cff 0%, #6ea8ff 100%);
+    background: #2563eb;
     border-color: transparent;
     color: #fff;
   }
@@ -1260,9 +2122,9 @@
   .category-card {
     background: #fff;
     border: 1px solid #e8eef6;
-    border-radius: 1rem;
+    border-radius: 0.9rem;
     padding: 1rem;
-    box-shadow: 0 4px 20px rgba(15, 23, 42, 0.04);
+    box-shadow: none;
     width: 100%;
     max-width: 100%;
     min-width: 0;
@@ -1344,6 +2206,20 @@
     padding-right: 0.2rem;
   }
 
+  .chart-body--donut {
+    max-height: none;
+    overflow: visible;
+  }
+
+  .chart-body--donut :global(canvas) {
+    max-height: 260px;
+  }
+
+  .alloc-row .chart-title {
+    font-size: 0.92rem;
+    text-align: center;
+  }
+
   .chart-body::-webkit-scrollbar {
     width: 4px;
     height: 4px;
@@ -1395,20 +2271,6 @@
     display: flex;
     align-items: flex-start;
     gap: 0.5rem;
-  }
-
-  .category-toggle {
-    border: none;
-    background: #f1f5f9;
-    color: #475569;
-    border-radius: 0.65rem;
-    width: 2rem;
-    height: 2rem;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
   }
 
   .category-meta {
@@ -1478,6 +2340,30 @@
     color: #dc2626;
   }
 
+  .icon-btn:disabled,
+  .history-delete:disabled,
+  .history-empty:disabled {
+    opacity: 0.65;
+    cursor: wait;
+    pointer-events: none;
+  }
+
+  .btn-spinner {
+    width: 1rem;
+    height: 1rem;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    display: inline-block;
+    animation: spin 0.7s linear infinite;
+    flex-shrink: 0;
+  }
+
+  .btn-spinner--sm {
+    width: 0.85rem;
+    height: 0.85rem;
+  }
+
   .category-empty {
     margin: 0.75rem 0 0;
     font-size: 0.82rem;
@@ -1520,6 +2406,49 @@
     font-weight: 700;
     color: #2563eb;
     white-space: nowrap;
+  }
+
+  .asset-status {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 0.75rem;
+    align-items: center;
+    margin-bottom: 0.65rem;
+  }
+
+  .update-chip {
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    padding: 0.18rem 0.5rem;
+    border-radius: 999px;
+    background: #ecfdf3;
+    color: #15803d;
+  }
+
+  .update-chip--stale {
+    background: #fff7ed;
+    color: #c2410c;
+  }
+
+  .update-meta {
+    font-size: 0.72rem;
+    color: #64748b;
+  }
+
+  .history-toggle {
+    width: 100%;
+    border: 1px solid #e8eef6;
+    background: #fff;
+    color: #475569;
+    border-radius: 0.75rem;
+    padding: 0.55rem 0.75rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
   }
 
   /* Mobile: jangan biarkan teks bernilai kepotong karena nowrap */
@@ -1634,6 +2563,18 @@
     transition: background 0.15s, border-color 0.15s, color 0.15s;
   }
 
+  .history-more-hint {
+    margin: 0.45rem 0 0;
+    padding: 0.35rem 0.5rem;
+    border-radius: 0.55rem;
+    background: #f8fafc;
+    border: 1px solid #e8eef6;
+    color: #94a3b8;
+    font-size: 0.65rem;
+    line-height: 1.4;
+    text-align: center;
+  }
+
   .history-empty {
     color: #dc2626;
     border-color: #fecaca;
@@ -1655,6 +2596,10 @@
     color: #fff;
     font-weight: 600;
     box-shadow: 0 6px 20px rgba(79, 140, 255, 0.25);
+  }
+
+  .fab-root {
+    display: none;
   }
 
   .floating-nav {
@@ -1712,7 +2657,7 @@
 
   .app-menu-grid {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
     gap: 0.5rem;
   }
 
@@ -1750,6 +2695,7 @@
 
   .app-menu-icon--blue { background: linear-gradient(135deg, #4f8cff, #2563eb); }
   .app-menu-icon--violet { background: linear-gradient(135deg, #8b5cf6, #6366f1); }
+  .app-menu-icon--indigo { background: linear-gradient(135deg, #6366f1, #4338ca); }
   .app-menu-icon--green { background: linear-gradient(135deg, #22c55e, #16a34a); }
   .app-menu-icon--amber { background: linear-gradient(135deg, #f59e0b, #d97706); }
 
@@ -1938,5 +2884,316 @@
     color: #64748b;
     margin: 0;
     text-align: center;
+  }
+
+  @media (min-width: 900px) {
+    .dashboard-shell {
+      gap: 1.35rem;
+    }
+
+    .floating-nav {
+      display: none;
+    }
+
+    .view-header {
+      flex-direction: row;
+      justify-content: space-between;
+      align-items: flex-end;
+      padding-bottom: 0.25rem;
+    }
+
+    .view-title {
+      font-size: 1.7rem;
+    }
+
+    .view-header__actions {
+      width: auto;
+    }
+
+    .input-compact {
+      width: auto;
+      min-width: 220px;
+    }
+
+    .summary-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1rem;
+    }
+
+    .compounding-grid {
+      display: grid;
+      grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+      gap: 1rem;
+      align-items: start;
+    }
+
+    .compounding-left-stack {
+      min-width: 0;
+    }
+
+    .compounding-form-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .compounding-source-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+
+    .compounding-summary-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.85rem;
+    }
+
+    .summary-card {
+      padding: 1.15rem 1.25rem;
+    }
+
+    .summary-value {
+      font-size: 1.25rem;
+    }
+
+    .panel {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 1rem;
+      align-items: center;
+    }
+
+    .panel-heading {
+      margin-bottom: 0;
+      white-space: nowrap;
+    }
+
+    .filter-stack {
+      display: grid;
+      grid-template-columns: minmax(220px, 1.4fr) minmax(280px, 1fr);
+      gap: 0.75rem;
+    }
+
+    .chart-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+    }
+
+    .alloc-row {
+      grid-column: 1 / -1;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .chart-card--wide {
+      grid-column: 1 / -1;
+    }
+
+    .chart-body {
+      max-height: none;
+    }
+
+    .data-split {
+      grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+      gap: 1.15rem;
+      align-items: stretch;
+      height: calc(100vh - 8.5rem);
+      min-height: 24rem;
+    }
+
+    .category-pane {
+      position: sticky;
+      top: 1.25rem;
+      background: #fff;
+      border: 1px solid #e8eef6;
+      border-radius: 1rem;
+      padding: 0.65rem;
+      height: 100%;
+      max-height: none;
+      overflow: auto;
+    }
+
+    .category-item {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: #475569;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 0.15rem;
+      padding: 0.7rem 0.8rem;
+      border-radius: 0.8rem;
+      cursor: pointer;
+      text-align: left;
+    }
+
+    .category-item:hover {
+      background: #f8fafc;
+    }
+
+    .category-item--active {
+      background: #eff6ff;
+      color: #1d4ed8;
+    }
+
+    .category-item__row {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      width: 100%;
+    }
+
+    .category-item__name {
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+
+    .category-item__total {
+      font-size: 0.75rem;
+      color: #64748b;
+    }
+
+    .category-item--active .category-item__total {
+      color: #3b82f6;
+    }
+
+    .asset-pane {
+      height: 100%;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .asset-pane .category-card {
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      height: 100%;
+      overflow: hidden;
+    }
+
+    .asset-pane .category-header {
+      flex-shrink: 0;
+      background: #fff;
+      z-index: 3;
+      padding-bottom: 0.55rem;
+    }
+
+    .fab-root {
+      display: flex;
+      position: fixed;
+      right: 2rem;
+      bottom: 2rem;
+      z-index: 60;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 0.7rem;
+    }
+
+    .fab-menu {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 0.55rem;
+    }
+
+    .fab-action {
+      border: none;
+      background: #fff;
+      color: #0f172a;
+      display: flex;
+      align-items: center;
+      gap: 0.7rem;
+      padding: 0.45rem 0.45rem 0.45rem 0.9rem;
+      border-radius: 999px;
+      cursor: pointer;
+      font-size: 0.85rem;
+      font-weight: 600;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+      border: 1px solid #e8eef6;
+    }
+
+    .fab-action__icon {
+      width: 2.1rem;
+      height: 2.1rem;
+      border-radius: 50%;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .fab-action__icon--green {
+      background: #16a34a;
+    }
+
+    .fab-action__icon--blue {
+      background: #2563eb;
+    }
+
+    .fab-main {
+      width: 3.4rem;
+      height: 3.4rem;
+      border: none;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #4f8cff, #2563eb);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      box-shadow: 0 10px 28px rgba(37, 99, 235, 0.35);
+    }
+
+    .fab-main--open {
+      background: #475569;
+      box-shadow: 0 10px 28px rgba(71, 85, 105, 0.35);
+    }
+
+    .category-card {
+      padding: 1.15rem;
+    }
+
+    .card-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      max-height: none;
+      overflow: auto;
+      margin-top: 0.35rem;
+    }
+
+    .asset-card {
+      background: #f8fafc;
+      border: 1px solid #eef2f7;
+      border-radius: 0.85rem;
+      padding: 0.9rem 1rem;
+      margin-top: 0.75rem;
+    }
+
+    .asset-card:first-child {
+      margin-top: 0.85rem;
+    }
+
+    .asset-header {
+      align-items: center;
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: #f8fafc;
+      padding: 0.35rem 0 0.45rem;
+      margin-bottom: 0.45rem;
+    }
+
+    .asset-value {
+      font-size: 0.95rem;
+    }
+
+    .add-category-btn {
+      display: none;
+    }
+  }
+
+  @media (min-width: 1280px) {
+    .data-split {
+      grid-template-columns: 360px minmax(0, 1fr);
+    }
   }
 </style>

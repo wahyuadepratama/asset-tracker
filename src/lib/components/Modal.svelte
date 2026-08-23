@@ -49,8 +49,8 @@
     border-radius: 1.1rem;
     width: 100%;
     max-width: 410px;
-    box-shadow: 0 8px 32px rgba(79, 140, 255, 0.13), 0 1.5px 8px rgba(0,0,0,0.04);
-    animation: modal-pop 0.22s cubic-bezier(.4,1.4,.6,1) both;
+    box-shadow: 0 16px 40px rgba(15, 23, 42, 0.12);
+    animation: modal-pop 0.18s ease both;
     overflow: visible;
     margin: 1rem;
     display: flex;
