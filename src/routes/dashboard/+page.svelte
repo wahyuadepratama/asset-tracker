@@ -7,12 +7,22 @@
   import { getAssetCategories, addAssetCategory, deleteAssetCategory, updateAssetCategory } from '$lib/model/asset_categories';
   import { getAssets, addAsset, deleteAsset } from '$lib/model/assets';
   import { getAssetHistory, addAssetHistory, deleteAssetHistory } from '$lib/model/asset_history';
-  import { dashboardView, dashboardCommands } from '$lib/stores/dashboard';
+  import { dashboardView, dashboardCommands, type DashboardView } from '$lib/stores/dashboard';
   import { applyCurrentSnapshots, buildCarryForwardChartData } from '$lib/utils/asset-carry-forward';
   import {
     estimateCompoundingFromCategory,
     type CompoundingHistoryEstimate
   } from '$lib/utils/compounding-estimate';
+  import {
+    REBALANCING_PALETTE,
+    categoryValueFromAssets,
+    computeRebalancing,
+    createRebalancingExtra,
+    createRebalancingGroup,
+    loadRebalancingGroups,
+    saveRebalancingGroups,
+    type RebalancingGroup
+  } from '$lib/utils/rebalancing';
 
   import Modal from '$lib/components/Modal.svelte';
   import AssetGrowthChart from '$lib/components/AssetGrowthChart.svelte';
@@ -22,6 +32,7 @@
   import AssetAllocationPieLiabilityvsNon from '$lib/components/AssetAllocationPieLiabilityvsNon.svelte';
   import AssetCustomDonut from '$lib/components/AssetCustomDonut.svelte';
   import CompoundingGrowthChart from '$lib/components/CompoundingGrowthChart.svelte';
+  import RebalancingDonut from '$lib/components/RebalancingDonut.svelte';
 
   let loading = true;
   let deletingCategoryId = '';
@@ -60,7 +71,7 @@
   let displayValueCurrency = '';
   let zeroValueAsset = 'show';
 
-  type ActiveView = 'data' | 'statistics' | 'compounding';
+  type ActiveView = DashboardView;
   type CompoundingPoint = {
     month: number;
     balance: number;
@@ -92,6 +103,21 @@
   let compoundingHistoryEstimateError = '';
   let compoundingEstimateCategoryId = '';
 
+  let rebalancingUserId = '';
+  let rebalancingReady = false;
+  let rebalancingGroups: RebalancingGroup[] = [];
+  $: rebalancingResult = computeRebalancing(rebalancingGroups, assets, assetCategories);
+  $: rebalancingComputed = rebalancingResult.computed;
+  $: rebalancingSlices = rebalancingResult.slices;
+  $: rebalancingTotal = rebalancingResult.total;
+  $: rebalancingOverlapIds = rebalancingResult.overlapCategoryIds;
+  $: rebalancingOverlapNames = rebalancingOverlapIds
+    .map((id) => assetCategories.find((category) => String(category.id) === id)?.name || id)
+    .filter(Boolean);
+  $: if (rebalancingReady) {
+    saveRebalancingGroups(rebalancingGroups, rebalancingUserId);
+  }
+
   const monthLabels = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
   $: activeView = $dashboardView;
@@ -104,12 +130,14 @@
   function getViewEyebrow(view: ActiveView) {
     if (view === 'statistics') return 'Ringkasan';
     if (view === 'compounding') return 'Simulasi';
+    if (view === 'rebalancing') return 'Alokasi';
     return 'Portfolio';
   }
 
   function getViewTitle(view: ActiveView) {
     if (view === 'statistics') return 'Statistik';
     if (view === 'compounding') return 'Compounding Calculator';
+    if (view === 'rebalancing') return 'Rebalancing Aset';
     return 'Data Aset';
   }
 
@@ -131,6 +159,88 @@
 
   function formatIdr(value: number) {
     return `IDR ${Math.round(value).toLocaleString('id-ID')}`;
+  }
+
+  function formatPercent(value: number) {
+    return `${value.toFixed(2)}%`;
+  }
+
+  function persistRebalancing(next: RebalancingGroup[]) {
+    rebalancingGroups = next;
+  }
+
+  function addRebalancingGroup() {
+    persistRebalancing([...rebalancingGroups, createRebalancingGroup(rebalancingGroups.length)]);
+  }
+
+  function removeRebalancingGroup(groupId: string) {
+    persistRebalancing(rebalancingGroups.filter((group) => group.id !== groupId));
+  }
+
+  function updateRebalancingLabel(groupId: string, label: string) {
+    persistRebalancing(
+      rebalancingGroups.map((group) => (group.id === groupId ? { ...group, label } : group))
+    );
+  }
+
+  function updateRebalancingColor(groupId: string, color: string) {
+    persistRebalancing(
+      rebalancingGroups.map((group) => (group.id === groupId ? { ...group, color } : group))
+    );
+  }
+
+  function toggleRebalancingCategory(groupId: string, categoryId: string) {
+    const id = String(categoryId);
+    persistRebalancing(
+      rebalancingGroups.map((group) => {
+        if (group.id !== groupId) return group;
+        const selected = group.categoryIds.includes(id);
+        return {
+          ...group,
+          categoryIds: selected
+            ? group.categoryIds.filter((item) => item !== id)
+            : [...group.categoryIds, id]
+        };
+      })
+    );
+  }
+
+  function addRebalancingExtra(groupId: string) {
+    persistRebalancing(
+      rebalancingGroups.map((group) =>
+        group.id === groupId
+          ? { ...group, extras: [...group.extras, createRebalancingExtra()] }
+          : group
+      )
+    );
+  }
+
+  function updateRebalancingExtra(
+    groupId: string,
+    extraId: string,
+    patch: { name?: string; value?: number }
+  ) {
+    persistRebalancing(
+      rebalancingGroups.map((group) => {
+        if (group.id !== groupId) return group;
+        return {
+          ...group,
+          extras: group.extras.map((extra) =>
+            extra.id === extraId ? { ...extra, ...patch } : extra
+          )
+        };
+      })
+    );
+  }
+
+  function removeRebalancingExtra(groupId: string, extraId: string) {
+    persistRebalancing(
+      rebalancingGroups.map((group) =>
+        group.id === groupId
+          ? { ...group, extras: group.extras.filter((extra) => extra.id !== extraId) }
+          : group
+      )
+    );
   }
 
   function getVisibleAssetsByCategory(categoryId: string) {
@@ -507,6 +617,10 @@
             showAddAssetModal = true;
           }
         });
+
+        rebalancingUserId = currentUser.id;
+        rebalancingGroups = loadRebalancingGroups(currentUser.id);
+        rebalancingReady = true;
 
         refreshDerivedData();
 
@@ -1185,6 +1299,187 @@
     </section>
   {/if}
 
+  {#if activeView === 'rebalancing'}
+    <section class="rebalancing-grid">
+      <div class="rebalancing-left-stack">
+        <article class="chart-card">
+          <div class="rebalancing-head">
+            <div>
+              <h2 class="chart-title">Label Aset</h2>
+              <p class="rebalancing-note">
+                Gabung kategori live + data manual. Donut update otomatis dari total tiap label.
+              </p>
+            </div>
+            <button type="button" class="compounding-source-btn compounding-source-btn--primary" on:click={addRebalancingGroup}>
+              <Icon icon="mdi:plus" width="16" height="16" />
+              Tambah Label
+            </button>
+          </div>
+
+          {#if rebalancingOverlapNames.length > 0}
+            <p class="rebalancing-warn">
+              Kategori dipakai di lebih dari 1 label: {rebalancingOverlapNames.join(', ')}. Nilainya dihitung dobel di donut.
+            </p>
+          {/if}
+
+          {#if rebalancingGroups.length === 0}
+            <p class="rebalancing-empty">
+              Belum ada label. Contoh: Aset A = kategori BTC + Saham X manual; Aset B = Kendaraan + Saham Y.
+            </p>
+          {:else}
+            <div class="rebalancing-group-list">
+              {#each rebalancingComputed as group, index (group.id)}
+                <section class="rebalancing-group" style={`--group-color: ${group.color}`}>
+                  <header class="rebalancing-group__head">
+                    <span class="rebalancing-group__swatch" aria-hidden="true"></span>
+                    <input
+                      class="input rebalancing-group__label"
+                      type="text"
+                      value={group.label}
+                      placeholder={`Aset ${String.fromCharCode(65 + (index % 26))}`}
+                      aria-label="Nama label aset"
+                      on:input={(event) =>
+                        updateRebalancingLabel(group.id, (event.currentTarget as HTMLInputElement).value)}
+                    />
+                    <button
+                      type="button"
+                      class="icon-btn icon-btn--danger"
+                      title="Hapus label"
+                      on:click={() => removeRebalancingGroup(group.id)}
+                    >
+                      <Icon icon="mdi:trash-can-outline" width="16" height="16" />
+                    </button>
+                  </header>
+
+                  <div class="rebalancing-colors" role="listbox" aria-label="Warna label">
+                    {#each REBALANCING_PALETTE as color}
+                      <button
+                        type="button"
+                        class="rebalancing-color"
+                        class:rebalancing-color--on={group.color === color}
+                        style={`background: ${color}`}
+                        aria-label={`Pilih warna ${color}`}
+                        on:click={() => updateRebalancingColor(group.id, color)}
+                      ></button>
+                    {/each}
+                  </div>
+
+                  <p class="rebalancing-sub">Kategori (nilai dari data aset)</p>
+                  {#if assetCategories.length === 0}
+                    <p class="rebalancing-empty rebalancing-empty--sm">Belum ada kategori. Tambah dulu di Data Aset.</p>
+                  {:else}
+                    <div class="exclude-chips">
+                      {#each assetCategories as category (category.id)}
+                        {@const categoryId = String(category.id)}
+                        {@const selected = group.categoryIds.includes(categoryId)}
+                        {@const overlap = rebalancingOverlapIds.includes(categoryId)}
+                        <label
+                          class="exclude-chip rebalancing-chip"
+                          class:rebalancing-chip--on={selected}
+                          class:rebalancing-chip--overlap={selected && overlap}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={selected}
+                            on:change={() => toggleRebalancingCategory(group.id, categoryId)}
+                          />
+                          {category.name}
+                          <span class="rebalancing-chip__value">
+                            {Math.round(categoryValueFromAssets(assets, categoryId)).toLocaleString('id-ID')}
+                          </span>
+                        </label>
+                      {/each}
+                    </div>
+                  {/if}
+
+                  <p class="rebalancing-sub">Data manual</p>
+                  <div class="rebalancing-extras">
+                    {#each group.extras as extra (extra.id)}
+                      <div class="rebalancing-extra">
+                        <input
+                          class="input"
+                          type="text"
+                          value={extra.name}
+                          placeholder="Saham X"
+                          aria-label="Nama data manual"
+                          on:input={(event) =>
+                            updateRebalancingExtra(group.id, extra.id, {
+                              name: (event.currentTarget as HTMLInputElement).value
+                            })}
+                        />
+                        <input
+                          class="input"
+                          type="number"
+                          min="0"
+                          step="1000"
+                          value={extra.value || ''}
+                          placeholder="Nilai"
+                          aria-label="Nilai data manual"
+                          on:input={(event) =>
+                            updateRebalancingExtra(group.id, extra.id, {
+                              value: Number((event.currentTarget as HTMLInputElement).value) || 0
+                            })}
+                        />
+                        <button
+                          type="button"
+                          class="icon-btn icon-btn--danger"
+                          title="Hapus data manual"
+                          on:click={() => removeRebalancingExtra(group.id, extra.id)}
+                        >
+                          <Icon icon="mdi:close" width="16" height="16" />
+                        </button>
+                      </div>
+                    {/each}
+                    <button type="button" class="rebalancing-add-extra" on:click={() => addRebalancingExtra(group.id)}>
+                      <Icon icon="mdi:plus" width="16" height="16" />
+                      Tambah data manual
+                    </button>
+                  </div>
+
+                  <footer class="rebalancing-group__foot">
+                    <span>{formatIdr(group.value)}</span>
+                    <strong>{formatPercent(group.percent)}</strong>
+                  </footer>
+                  {#if group.parts.length > 0}
+                    <ul class="rebalancing-parts">
+                      {#each group.parts as part, partIndex (`${group.id}-${part.kind}-${partIndex}`)}
+                        <li>
+                          <span>{part.kind === 'category' ? 'Kategori' : 'Manual'}: {part.name}</span>
+                          <span>{Math.round(part.value).toLocaleString('id-ID')}</span>
+                        </li>
+                      {/each}
+                    </ul>
+                  {/if}
+                </section>
+              {/each}
+            </div>
+          {/if}
+        </article>
+      </div>
+
+      <article class="chart-card rebalancing-chart-card">
+        <h2 class="chart-title">Donut Alokasi</h2>
+        <p class="rebalancing-note">Total dinamis dari semua label. Persentase dihitung otomatis.</p>
+        <div class="chart-body chart-body--donut">
+          <RebalancingDonut slices={rebalancingSlices} />
+        </div>
+        {#if rebalancingComputed.length > 0}
+          <ul class="rebalancing-legend">
+            {#each rebalancingComputed as group (group.id)}
+              <li>
+                <span class="rebalancing-legend__dot" style={`background: ${group.color}`}></span>
+                <span class="rebalancing-legend__name">{group.label.trim() || 'Tanpa label'}</span>
+                <span class="rebalancing-legend__value">{formatIdr(group.value)}</span>
+                <strong class="rebalancing-legend__pct">{formatPercent(group.percent)}</strong>
+              </li>
+            {/each}
+          </ul>
+          <p class="rebalancing-total">Total {formatIdr(rebalancingTotal)}</p>
+        {/if}
+      </article>
+    </section>
+  {/if}
+
   {#if activeView === 'data'}
     {#if visibleCategories.length > 0}
       <div class="data-split">
@@ -1403,6 +1698,10 @@
           <button type="button" class="app-menu-item" class:app-menu-item--active={activeView === 'compounding'} on:click={() => setActiveView('compounding')}>
             <span class="app-menu-icon app-menu-icon--indigo"><Icon icon="mdi:chart-bell-curve-cumulative" width="24" height="24" /></span>
             <span>Compounding</span>
+          </button>
+          <button type="button" class="app-menu-item" class:app-menu-item--active={activeView === 'rebalancing'} on:click={() => setActiveView('rebalancing')}>
+            <span class="app-menu-icon app-menu-icon--amber"><Icon icon="mdi:chart-donut" width="24" height="24" /></span>
+            <span>Rebalancing</span>
           </button>
           <button type="button" class="app-menu-item" on:click={() => { closeAppMenu(); showAddCategoryModal = true; }}>
             <span class="app-menu-icon app-menu-icon--green"><Icon icon="mdi:folder-plus-outline" width="24" height="24" /></span>
@@ -2106,6 +2405,262 @@
 
   .compounding-chart-body {
     width: 100%;
+  }
+
+  .rebalancing-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .rebalancing-left-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    min-width: 0;
+  }
+
+  .rebalancing-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 0.85rem;
+  }
+
+  .rebalancing-head .compounding-source-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+  }
+
+  .rebalancing-note {
+    margin: 0.25rem 0 0;
+    color: #64748b;
+    font-size: 0.76rem;
+    line-height: 1.5;
+  }
+
+  .rebalancing-warn {
+    margin: 0 0 0.85rem;
+    font-size: 0.76rem;
+    color: #b45309;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-radius: 0.6rem;
+    padding: 0.5rem 0.65rem;
+  }
+
+  .rebalancing-empty {
+    margin: 0;
+    color: #64748b;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    padding: 0.4rem 0 0.2rem;
+  }
+
+  .rebalancing-empty--sm {
+    font-size: 0.76rem;
+    padding: 0;
+  }
+
+  .rebalancing-group-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .rebalancing-group {
+    border: 1px solid #e8eef6;
+    border-radius: 0.85rem;
+    padding: 0.85rem;
+    background: #f8fafc;
+  }
+
+  .rebalancing-group__head {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 0.45rem;
+    align-items: center;
+  }
+
+  .rebalancing-group__swatch {
+    width: 0.85rem;
+    height: 0.85rem;
+    border-radius: 999px;
+    background: var(--group-color, #2563eb);
+    flex-shrink: 0;
+  }
+
+  .rebalancing-group__label {
+    min-width: 0;
+  }
+
+  .rebalancing-colors {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin: 0.7rem 0 0.85rem;
+  }
+
+  .rebalancing-color {
+    width: 1.05rem;
+    height: 1.05rem;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .rebalancing-color--on {
+    border-color: #0f172a;
+    box-shadow: 0 0 0 2px #fff;
+  }
+
+  .rebalancing-sub {
+    margin: 0 0 0.4rem;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #64748b;
+  }
+
+  .rebalancing-chip--on {
+    background: #eff6ff;
+    border-color: #bfdbfe;
+    color: #1d4ed8;
+  }
+
+  .rebalancing-chip--overlap {
+    background: #fffbeb;
+    border-color: #fde68a;
+    color: #b45309;
+  }
+
+  .rebalancing-chip__value {
+    font-weight: 500;
+    opacity: 0.75;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .rebalancing-extras {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    margin-bottom: 0.7rem;
+  }
+
+  .rebalancing-extra {
+    display: grid;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto;
+    gap: 0.4rem;
+    align-items: center;
+  }
+
+  .rebalancing-add-extra {
+    border: 1px dashed #cbd5e1;
+    background: #fff;
+    color: #334155;
+    border-radius: 0.7rem;
+    padding: 0.5rem 0.7rem;
+    font-size: 0.76rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.3rem;
+  }
+
+  .rebalancing-add-extra:hover {
+    background: #f8fafc;
+  }
+
+  .rebalancing-group__foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.75rem;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: #334155;
+    padding-top: 0.15rem;
+  }
+
+  .rebalancing-group__foot strong {
+    color: #2563eb;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .rebalancing-parts {
+    list-style: none;
+    margin: 0.45rem 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+
+  .rebalancing-parts li {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.75rem;
+    font-size: 0.72rem;
+    color: #64748b;
+  }
+
+  .rebalancing-legend {
+    list-style: none;
+    margin: 0.85rem 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .rebalancing-legend li {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    gap: 0.45rem;
+    align-items: center;
+    font-size: 0.78rem;
+    color: #334155;
+  }
+
+  .rebalancing-legend__dot {
+    width: 0.7rem;
+    height: 0.7rem;
+    border-radius: 999px;
+  }
+
+  .rebalancing-legend__name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+  }
+
+  .rebalancing-legend__value {
+    color: #64748b;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .rebalancing-legend__pct {
+    font-variant-numeric: tabular-nums;
+    color: #0f172a;
+    min-width: 4.2rem;
+    text-align: right;
+  }
+
+  .rebalancing-total {
+    margin: 0.75rem 0 0;
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: #0f172a;
+    text-align: right;
   }
 
   .summary-card {
@@ -2961,6 +3516,18 @@
       grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
       gap: 1rem;
       align-items: start;
+    }
+
+    .rebalancing-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(280px, 400px);
+      gap: 1rem;
+      align-items: start;
+    }
+
+    .rebalancing-chart-card {
+      position: sticky;
+      top: 1rem;
     }
 
     .compounding-left-stack {

@@ -101,6 +101,16 @@
   }
 
   $: donutData = getDonutData(assets, assetCategories, excludeAssetIds, groupBy);
+  $: filteredTotal = donutData.data.reduce((sum, value) => sum + Number(value || 0), 0);
+
+  function formatCompact(value: number): string {
+    const abs = Math.abs(value);
+    const sign = value < 0 ? '-' : '';
+    if (abs >= 1_000_000_000) return sign + (abs / 1_000_000_000).toFixed(2) + 'B';
+    if (abs >= 1_000_000) return sign + (abs / 1_000_000).toFixed(2) + 'M';
+    if (abs >= 1_000) return sign + (abs / 1_000).toFixed(2) + 'K';
+    return sign + abs.toFixed(2);
+  }
 
   function destroyChart() {
     allocationChart?.destroy();
@@ -141,7 +151,7 @@
       options: {
         responsive: true,
         maintainAspectRatio: true,
-        cutout: '54%',
+        cutout: '58%',
         plugins: {
           legend: { display: false },
           title: { display: false },
@@ -173,7 +183,12 @@
 
 <div class="donut-wrap">
   <canvas bind:this={pieCanvas} class:donut-canvas--hidden={donutData.data.length === 0}></canvas>
-  {#if donutData.data.length === 0}
+  {#if donutData.data.length > 0}
+    <div class="donut-center" aria-label="Total aset terfilter">
+      <span class="donut-center__label">Total</span>
+      <strong class="donut-center__value">{formatCompact(filteredTotal)}</strong>
+    </div>
+  {:else}
     <p class="donut-empty">Belum ada data untuk chart kustom.</p>
   {/if}
 </div>
@@ -185,6 +200,34 @@
     margin: 0 auto;
     padding: 0.5rem 0;
     position: relative;
+  }
+
+  .donut-center {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    text-align: center;
+    line-height: 1.1;
+  }
+
+  .donut-center__label {
+    font-size: 0.68rem;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #94a3b8;
+  }
+
+  .donut-center__value {
+    margin-top: 0.12rem;
+    font-size: 1.05rem;
+    font-weight: 800;
+    color: #0f172a;
+    font-variant-numeric: tabular-nums;
   }
 
   .donut-canvas--hidden {

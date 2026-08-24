@@ -78,6 +78,15 @@
         <Icon icon="mdi:chart-bell-curve-cumulative" width="18" height="18" />
         Compounding
       </button>
+      <button
+        type="button"
+        class="nav-item"
+        class:nav-item--active={$dashboardView === 'rebalancing'}
+        on:click={() => setView('rebalancing')}
+      >
+        <Icon icon="mdi:chart-donut" width="18" height="18" />
+        Rebalancing
+      </button>
     </nav>
 
     <div class="sidebar-user">
