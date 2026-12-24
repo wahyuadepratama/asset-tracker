@@ -17,6 +17,12 @@ export async function getCurrentUser() {
   return { user: data?.user, error };
 }
 
+/** Simpan preferensi di metadata akun, supaya sama di semua perangkat. */
+export async function updateUserMetadata(metadata: Record<string, unknown>) {
+  const { data, error } = await supabase.auth.updateUser({ data: metadata });
+  return { user: data?.user, error };
+}
+
 export async function getAccessToken(userId: string) {
   const { data, error } = await supabase.auth.getSession();
   return { access_token: data?.session?.access_token, error };

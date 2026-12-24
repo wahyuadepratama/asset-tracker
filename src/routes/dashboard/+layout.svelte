@@ -1,422 +1,507 @@
 <script lang="ts">
   import '../../global.css';
+  import '$lib/styles/dashboard.css';
   import Icon from '@iconify/svelte';
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
+  import { page } from '$app/stores';
   import { getCurrentUser, logout } from '$lib/supabase/auth';
-  import { dashboardView, type DashboardView } from '$lib/stores/dashboard';
+  import Modal from '$lib/components/Modal.svelte';
+  import Toasts from '$lib/components/ui/Toasts.svelte';
+  import {
+    DASHBOARD_VIEWS,
+    SETTINGS_VIEW,
+    dashboardCommands,
+    dashboardHref,
+    dashboardTitle,
+    parseDashboardView,
+    type DashboardCommands
+  } from '$lib/stores/dashboard';
 
-  let showDropdown = false;
-  let username: any = {};
   let currentUser: any = null;
+  let email = '';
+  let addMenuOpen = false;
+  let accountOpen = false;
+
+  $: activeView = parseDashboardView($page.url.searchParams.get('view'));
+  $: activeTitle = dashboardTitle(activeView);
 
   onMount(async () => {
     const { user } = await getCurrentUser();
-
     if (!user) {
       goto('/login');
       return;
     }
-
     currentUser = user;
-    username = user.email;
+    email = user.email ?? '';
   });
 
-  function handleLogout() {
-    logout();
+  async function handleLogout() {
+    accountOpen = false;
+    await logout();
     goto('/login');
   }
 
-  function toggleDropdown() {
-    showDropdown = !showDropdown;
-  }
+  const ADD_ACTIONS: { command: keyof DashboardCommands; icon: string; title: string; text: string }[] = [
+    { command: 'recordValue', icon: 'mdi:pencil-plus-outline', title: 'Catat nilai', text: 'Update nilai aset yang sudah ada' },
+    { command: 'addAsset', icon: 'mdi:wallet-plus-outline', title: 'Aset baru', text: 'Rekening, saham, rumah, cicilan, dan lainnya' },
+    { command: 'addCategory', icon: 'mdi:folder-plus-outline', title: 'Kategori baru', text: 'Kelompok untuk mengatur aset Anda' }
+  ];
 
-  function closeDropdown() {
-    showDropdown = false;
-  }
-
-  function setView(view: DashboardView) {
-    dashboardView.set(view);
+  function runCommand(command: keyof DashboardCommands) {
+    addMenuOpen = false;
+    $dashboardCommands?.[command]();
   }
 </script>
 
 <div class="app-shell">
-  <aside class="sidebar" aria-label="Navigasi desktop">
-    <div class="sidebar-brand">
-      <span class="brand-mark">AT</span>
-      <div>
-        <p class="brand-kicker">Portfolio</p>
-        <h1 class="brand-title">Asset Tracker</h1>
-      </div>
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand__mark" aria-hidden="true">AT</span>
+      <span class="brand__name">Asset Tracker</span>
     </div>
 
-    <nav class="sidebar-nav">
-      <button
-        type="button"
-        class="nav-item"
-        class:nav-item--active={$dashboardView === 'data'}
-        on:click={() => setView('data')}
-      >
-        <Icon icon="mdi:database-outline" width="18" height="18" />
-        Data Aset
-      </button>
-      <button
-        type="button"
-        class="nav-item"
-        class:nav-item--active={$dashboardView === 'statistics'}
-        on:click={() => setView('statistics')}
-      >
-        <Icon icon="mdi:chart-areaspline" width="18" height="18" />
-        Statistik
-      </button>
-      <button
-        type="button"
-        class="nav-item"
-        class:nav-item--active={$dashboardView === 'compounding'}
-        on:click={() => setView('compounding')}
-      >
-        <Icon icon="mdi:chart-bell-curve-cumulative" width="18" height="18" />
-        Compounding
-      </button>
-      <button
-        type="button"
-        class="nav-item"
-        class:nav-item--active={$dashboardView === 'rebalancing'}
-        on:click={() => setView('rebalancing')}
-      >
-        <Icon icon="mdi:chart-donut" width="18" height="18" />
-        Rebalancing
-      </button>
+    <nav class="sidebar__nav" aria-label="Navigasi utama">
+      {#each DASHBOARD_VIEWS as view (view.id)}
+        <a class="nav-link" href={dashboardHref(view.id)} aria-current={activeView === view.id ? 'page' : undefined}>
+          <Icon icon={view.icon} width="20" height="20" />
+          {view.label}
+        </a>
+      {/each}
     </nav>
 
-    <div class="sidebar-user">
-      <div class="user-chip">
-        <Icon icon="mdi:account-circle" width="28" height="28" />
-        <span class="user-email">{username || 'Memuat...'}</span>
-      </div>
-      <button type="button" class="logout-btn" on:click={handleLogout}>
+    <div class="sidebar__user">
+      <a
+        class="nav-link sidebar__settings"
+        href={dashboardHref(SETTINGS_VIEW.id)}
+        aria-current={activeView === SETTINGS_VIEW.id ? 'page' : undefined}
+      >
+        <Icon icon={SETTINGS_VIEW.icon} width="20" height="20" />
+        {SETTINGS_VIEW.label}
+      </a>
+      <span class="sidebar__email">{email || 'Memuat...'}</span>
+      <button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" on:click={handleLogout}>
         <Icon icon="mdi:logout" width="18" height="18" />
         Keluar
       </button>
     </div>
   </aside>
 
-  <div class="app-content">
-    <header class="mobile-header">
-      <span class="header-title">Asset Tracker</span>
-      <div class="user-menu-container">
-        <button class="user-avatar-btn" on:click={toggleDropdown} aria-label="User menu">
-          <Icon icon="mdi:account-circle" width="32" height="32" />
+  <div class="content">
+    <header class="topbar">
+      <div class="topbar__inner">
+        <h1 class="topbar__title">{activeTitle}</h1>
+        <button
+          type="button"
+          class="ui-btn ui-btn--primary topbar__add"
+          disabled={!$dashboardCommands}
+          on:click={() => (addMenuOpen = true)}
+        >
+          <Icon icon="mdi:plus" width="20" height="20" />
+          Tambah
         </button>
-        {#if showDropdown}
-          <!-- svelte-ignore a11y_click_events_have_key_events -->
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="dropdown-backdrop" on:click={closeDropdown} role="button" tabindex="0"></div>
-          <div class="user-dropdown">
-            <div class="user-info">
-              <div class="user-name">{username}</div>
-            </div>
-            <div class="dropdown-divider"></div>
-            <ul class="dropdown-list">
-              <li>
-                <button class="dropdown-item logout" on:click={handleLogout}>
-                  <Icon icon="mdi:logout" width="20" /> <span>Sign out</span>
-                </button>
-              </li>
-            </ul>
-          </div>
-        {/if}
+        <button type="button" class="avatar" aria-label="Akun" on:click={() => (accountOpen = true)}>
+          {#if email}
+            {email[0].toUpperCase()}
+          {:else}
+            <Icon icon="mdi:account-outline" width="20" height="20" />
+          {/if}
+        </button>
       </div>
     </header>
 
     <main>
       <slot {currentUser} />
     </main>
-
-    <footer class="mobile-footer">
-      &copy; {new Date().getFullYear()} Asset Tracker
-    </footer>
   </div>
+
+  <nav class="tabbar" aria-label="Navigasi utama">
+    {#each DASHBOARD_VIEWS as view, index (view.id)}
+      {#if index === 2}
+        <button
+          type="button"
+          class="tabbar__add"
+          aria-label="Tambah"
+          disabled={!$dashboardCommands}
+          on:click={() => (addMenuOpen = true)}
+        >
+          <span><Icon icon="mdi:plus" width="26" height="26" /></span>
+        </button>
+      {/if}
+      <a class="tabbar__link" href={dashboardHref(view.id)} aria-current={activeView === view.id ? 'page' : undefined}>
+        <Icon icon={view.icon} width="24" height="24" />
+        <span>{view.label}</span>
+      </a>
+    {/each}
+  </nav>
+
+  <Modal show={addMenuOpen} title="Tambah" onClose={() => (addMenuOpen = false)}>
+    <ul class="add-menu">
+      {#each ADD_ACTIONS as action (action.command)}
+        <li>
+          <button type="button" on:click={() => runCommand(action.command)}>
+            <span class="add-menu__icon"><Icon icon={action.icon} width="22" height="22" /></span>
+            <span>
+              <strong>{action.title}</strong>
+              <small>{action.text}</small>
+            </span>
+          </button>
+        </li>
+      {/each}
+    </ul>
+  </Modal>
+
+  <Modal show={accountOpen} title="Akun" subtitle={email} onClose={() => (accountOpen = false)}>
+    <div class="ui-actions">
+      <a class="ui-btn account__link" href={dashboardHref(SETTINGS_VIEW.id)} on:click={() => (accountOpen = false)}>
+        <Icon icon={SETTINGS_VIEW.icon} width="20" height="20" />
+        {SETTINGS_VIEW.label}
+      </a>
+      <button type="button" class="ui-btn" on:click={handleLogout}>
+        <Icon icon="mdi:logout" width="20" height="20" />
+        Keluar
+      </button>
+    </div>
+  </Modal>
+
+  <Toasts />
 </div>
 
 <style>
-  *, *::before, *::after {
+  :global(body:has(> div > .app-shell)) {
+    margin: 0;
+    background: var(--ui-bg);
+  }
+
+  .app-shell,
+  .app-shell :global(*),
+  .app-shell :global(*::before),
+  .app-shell :global(*::after) {
     box-sizing: border-box;
   }
 
   .app-shell {
-    min-height: 100vh;
-    display: flex;
-    background: #f5f7fb;
-    font-family: 'Inter', 'Segoe UI', Arial, sans-serif;
-    color: #0f172a;
+    --page-gutter: 1rem;
+    --topbar-height: 3.5rem;
+    min-height: 100dvh;
+    background: var(--ui-bg);
+    color: var(--ui-text);
+    font-family: var(--ui-font);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -webkit-text-size-adjust: 100%;
   }
 
   .sidebar {
     display: none;
   }
 
-  .app-content {
+  .content {
+    min-width: 0;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: var(--ui-bg);
+  }
+
+  .topbar__inner {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    height: var(--topbar-height);
+    max-width: 78rem;
+    margin: 0 auto;
+    padding: 0 var(--page-gutter);
+  }
+
+  .topbar__title {
     flex: 1;
     min-width: 0;
-    display: flex;
-    flex-direction: column;
-  }
-
-  main {
-    flex: 1;
-    width: 100%;
-    max-width: 430px;
-    margin: 0 auto;
-    padding: 1rem 1rem 6rem;
-  }
-
-  .mobile-header {
-    background: #fff;
-    color: #0f172a;
-    padding: 0.9rem 1rem;
-    font-size: 1.05rem;
+    margin: 0;
+    font-size: 1.25rem;
     font-weight: 700;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    width: 100%;
-    max-width: 430px;
-    margin: 0 auto;
-    border-bottom: 1px solid #e8eef6;
-    position: relative;
+    letter-spacing: -0.02em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  .mobile-footer {
+  .topbar__add {
     display: none;
   }
 
-  .header-title {
-    flex: 1;
-    text-align: center;
-  }
-
-  .user-menu-container {
-    position: relative;
+  .avatar {
     display: flex;
     align-items: center;
-    z-index: 20;
-  }
-
-  .user-avatar-btn {
-    background: none;
-    border: none;
-    cursor: pointer;
+    justify-content: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    margin-right: -0.25rem;
     padding: 0;
-    color: #334155;
-    display: flex;
-    align-items: center;
+    border: 0.25rem solid var(--ui-bg);
+    border-radius: 50%;
+    background: #dfe5ee;
+    color: var(--ui-text);
+    font: inherit;
+    font-size: 0.875rem;
+    font-weight: 700;
+    cursor: pointer;
   }
 
-  .dropdown-backdrop {
+  main {
+    max-width: 78rem;
+    margin: 0 auto;
+    padding: 0.25rem var(--page-gutter) calc(var(--ui-nav-height) + env(safe-area-inset-bottom) + 1.5rem);
+  }
+
+  .tabbar {
     position: fixed;
-    inset: 0;
-    z-index: 10;
-    background: transparent;
+    inset: auto 0 0;
+    z-index: 50;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding: 0 max(0.25rem, calc((100% - 32rem) / 2)) env(safe-area-inset-bottom);
+    border-top: 1px solid var(--ui-border);
+    background: var(--ui-surface);
   }
 
-  .user-dropdown {
-    position: absolute;
-    right: 0;
-    top: 42px;
-    min-width: 220px;
-    background: #fff;
-    color: #222;
-    border-radius: 12px;
-    box-shadow: 0 8px 28px rgba(15, 23, 42, 0.12);
-    z-index: 30;
-    padding: 0.4rem 0;
-    border: 1px solid #e8eef6;
-  }
-
-  .user-info {
-    padding: 0.7rem 1.2rem 0.5rem;
-  }
-
-  .user-name {
-    font-weight: 600;
-    font-size: 0.92rem;
-    overflow-wrap: anywhere;
-  }
-
-  .dropdown-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-
-  .dropdown-item {
+  .tabbar__link,
+  .tabbar__add {
     display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: 0.7em;
-    width: 100%;
-    padding: 0.7em 1.2em;
-    background: none;
+    justify-content: center;
+    gap: 0.125rem;
+    height: var(--ui-nav-height);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .tabbar__link {
+    color: var(--ui-text-3);
+    font-size: clamp(0.65625rem, 2.9vw, 0.75rem);
+    font-weight: 500;
+    text-decoration: none;
+  }
+
+  .tabbar__link[aria-current='page'] {
+    color: var(--ui-primary);
+    font-weight: 650;
+  }
+
+  .tabbar__add {
+    padding: 0;
     border: none;
-    color: #222;
-    font-size: 0.95rem;
+    background: none;
     cursor: pointer;
   }
 
-  .dropdown-item span {
-    flex: 1;
+  .tabbar__add span {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 3rem;
+    height: 3rem;
+    border-radius: 1rem;
+    background: var(--ui-primary);
+    color: #fff;
+    transition: background-color 0.15s;
+  }
+
+  .tabbar__add:active span {
+    background: var(--ui-primary-hover);
+  }
+
+  .tabbar__add:disabled span {
+    opacity: 0.5;
+  }
+
+  .avatar:focus-visible,
+  .nav-link:focus-visible,
+  .tabbar__link:focus-visible,
+  .tabbar__add:focus-visible,
+  .add-menu button:focus-visible {
+    outline: 2px solid var(--ui-primary);
+    outline-offset: -2px;
+  }
+
+  .account__link {
+    text-decoration: none;
+  }
+
+  .add-menu {
+    margin: 0 -0.5rem;
+    padding: 0 0 max(1rem, env(safe-area-inset-bottom));
+    list-style: none;
+  }
+
+  .add-menu button {
+    display: flex;
+    align-items: center;
+    gap: 0.875rem;
+    width: 100%;
+    padding: 0.75rem 0.5rem;
+    border: none;
+    border-radius: 0.75rem;
+    background: none;
+    color: var(--ui-text);
+    font: inherit;
     text-align: left;
+    cursor: pointer;
   }
 
-  .dropdown-item.logout {
-    color: #d32f2f;
-    font-weight: 500;
+  .add-menu button:hover {
+    background: var(--ui-surface-2);
   }
 
-  .dropdown-divider {
-    height: 1px;
-    background: #f0f0f0;
-    margin: 0.2em 0;
+  .add-menu strong,
+  .add-menu small {
+    display: block;
   }
 
-  @media (min-width: 900px) {
+  .add-menu strong {
+    font-size: 0.9375rem;
+    font-weight: 650;
+  }
+
+  .add-menu small {
+    font-size: 0.8125rem;
+    color: var(--ui-text-3);
+  }
+
+  .add-menu__icon {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 2.75rem;
+    height: 2.75rem;
+    border-radius: 0.75rem;
+    background: var(--ui-primary-soft);
+    color: var(--ui-primary);
+  }
+
+  @media (min-width: 720px) {
     .app-shell {
+      --page-gutter: 1.5rem;
+    }
+  }
+
+  @media (min-width: 1024px) {
+    .app-shell {
+      --page-gutter: 2rem;
+      --topbar-height: 4.5rem;
       display: grid;
-      grid-template-columns: 260px 1fr;
-      background: #f3f6fb;
+      grid-template-columns: 14.5rem minmax(0, 1fr);
     }
 
     .sidebar {
-      display: flex;
-      flex-direction: column;
-      gap: 1.35rem;
-      background: #fff;
-      border-right: 1px solid #e6edf6;
-      padding: 1.6rem 1.1rem;
       position: sticky;
       top: 0;
-      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      gap: 1.5rem;
+      height: 100dvh;
+      padding: 1.25rem 0.75rem;
+      border-right: 1px solid var(--ui-border);
+      background: var(--ui-surface);
     }
 
-    .app-content {
-      overflow: auto;
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.625rem;
+      padding: 0 0.5rem;
     }
 
-    .sidebar-brand {
+    .brand__mark {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 2rem;
+      height: 2rem;
+      border-radius: 0.5rem;
+      background: var(--ui-primary);
+      color: #fff;
+      font-size: 0.75rem;
+      font-weight: 700;
+    }
+
+    .brand__name {
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+
+    .sidebar__nav {
+      display: flex;
+      flex-direction: column;
+      gap: 0.125rem;
+    }
+
+    .nav-link {
       display: flex;
       align-items: center;
       gap: 0.75rem;
-      padding: 0 0.4rem;
+      min-height: 2.75rem;
+      padding: 0 0.75rem;
+      border-radius: var(--ui-radius-sm);
+      color: var(--ui-text-2);
+      font-size: 0.9375rem;
+      font-weight: 500;
+      text-decoration: none;
+      transition: background-color 0.15s, color 0.15s;
     }
 
-    .brand-mark {
-      width: 2.2rem;
-      height: 2.2rem;
-      border-radius: 0.7rem;
-      background: #2563eb;
-      color: #fff;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 0.78rem;
-      font-weight: 700;
+    .nav-link:hover {
+      background: var(--ui-surface-2);
     }
 
-    .brand-kicker {
-      margin: 0;
-      font-size: 0.68rem;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: #94a3b8;
-      font-weight: 600;
+    .nav-link[aria-current='page'] {
+      background: var(--ui-primary-soft);
+      color: var(--ui-primary-ink);
+      font-weight: 650;
     }
 
-    .brand-title {
-      margin: 0.1rem 0 0;
-      font-size: 1rem;
-      font-weight: 700;
-    }
-
-    .sidebar-nav {
+    .sidebar__user {
       display: flex;
       flex-direction: column;
-      gap: 0.35rem;
-    }
-
-    .nav-item {
-      width: 100%;
-      border: none;
-      background: transparent;
-      color: #475569;
-      display: flex;
-      align-items: center;
-      gap: 0.65rem;
-      padding: 0.72rem 0.85rem;
-      border-radius: 0.85rem;
-      cursor: pointer;
-      font-size: 0.9rem;
-      font-weight: 600;
-      text-align: left;
-      transition: background 0.15s, color 0.15s;
-    }
-
-    .nav-item--active {
-      background: #eff6ff;
-      color: #1d4ed8;
-    }
-
-    .nav-item:hover {
-      background: #f8fafc;
-    }
-
-    .sidebar-user {
+      align-items: flex-start;
+      gap: 0.25rem;
       margin-top: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 0.65rem;
-      padding-top: 1rem;
-      border-top: 1px solid #e8eef6;
+      padding: 0.75rem 0 0;
+      border-top: 1px solid var(--ui-border);
     }
 
-    .user-chip {
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-      color: #334155;
-      font-size: 0.8rem;
-      padding: 0 0.3rem;
+    .sidebar__settings {
+      width: 100%;
+      margin-bottom: 0.5rem;
     }
 
-    .user-email {
+    .sidebar__email {
+      padding: 0 0.75rem;
+      font-size: 0.8125rem;
+      color: var(--ui-text-3);
       overflow-wrap: anywhere;
-      line-height: 1.35;
     }
 
-    .logout-btn {
-      border: 1px solid #fee2e2;
-      background: #fff;
-      color: #dc2626;
-      border-radius: 0.75rem;
-      padding: 0.6rem 0.75rem;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 0.4rem;
-      cursor: pointer;
-      font-size: 0.85rem;
-      font-weight: 600;
+    .topbar__title {
+      font-size: 1.5rem;
     }
 
-    .mobile-header,
-    .mobile-footer {
+    .topbar__add {
+      display: inline-flex;
+    }
+
+    .avatar,
+    .tabbar {
       display: none;
     }
 
     main {
-      max-width: 1240px;
-      width: 100%;
-      margin: 0 auto;
-      padding: 2rem 2.4rem 3rem;
+      padding-top: 0.5rem;
+      padding-bottom: 3rem;
     }
   }
 </style>

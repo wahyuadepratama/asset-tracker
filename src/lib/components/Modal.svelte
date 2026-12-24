@@ -1,103 +1,182 @@
+<script lang="ts">
+  import Icon from '@iconify/svelte';
 
-<script>
-  import { fade, scale } from 'svelte/transition';
+  /** Dialog di desktop, bottom sheet di mobile. Fokus, Esc, dan latar inert ditangani <dialog> bawaan browser. */
   export let show = false;
+  export let title = '';
+  export let subtitle = '';
   export let onClose = () => {};
+
+  const titleId = `modal-title-${Math.random().toString(36).slice(2, 9)}`;
+  let pressedBackdrop = false;
+
+  function openDialog(node: HTMLDialogElement) {
+    const previousFocus = document.activeElement as HTMLElement | null;
+    node.showModal();
+    // Di layar sentuh jangan langsung fokus ke input, supaya keyboard tidak menutupi sheet.
+    const target = matchMedia('(pointer: fine)').matches
+      ? node.querySelector<HTMLElement>('[data-autofocus]')
+      : null;
+    (target ?? node).focus();
+
+    return {
+      destroy() {
+        node.close();
+        if (previousFocus?.isConnected) previousFocus.focus();
+      }
+    };
+  }
+
+  function handleNativeClose(event: Event) {
+    if ((event.currentTarget as HTMLElement).isConnected) onClose();
+  }
 </script>
 
 {#if show}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div
-    class="modal-backdrop"
-    on:click={onClose}
-    transition:fade={{ duration: 10 }}>
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <div
-      class="modal"
-      on:click|stopPropagation
-      transition:scale={{ duration: 10, start: 1 }}>
-      <div class="modal-scrollable-content">
+  <dialog
+    class="modal"
+    aria-labelledby={titleId}
+    tabindex="-1"
+    use:openDialog
+    on:cancel|preventDefault={onClose}
+    on:close={handleNativeClose}
+    on:pointerdown={(event) => (pressedBackdrop = event.target === event.currentTarget)}
+    on:click={(event) => {
+      if (pressedBackdrop && event.target === event.currentTarget) onClose();
+    }}
+  >
+    <div class="modal__panel">
+      <header class="modal__head">
+        <div class="modal__heading">
+          <h2 class="modal__title" id={titleId}>{title}</h2>
+          {#if subtitle}<p class="modal__subtitle">{subtitle}</p>{/if}
+        </div>
+        <button type="button" class="ui-btn ui-btn--ghost ui-btn--icon modal__close" on:click={onClose} aria-label="Tutup">
+          <Icon icon="mdi:close" width="22" height="22" />
+        </button>
+      </header>
+      <div class="modal__body">
         <slot />
       </div>
-      <button class="modal-close-btn" on:click={onClose} aria-label="Tutup modal">
-        &times;
-      </button>
     </div>
-  </div>
+  </dialog>
 {/if}
 
 <style>
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    width: 100vw;
-    height: 100vh;
-    background: rgba(30, 41, 59, 0.32);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 1000;
-    transition: background 0.2s;
-    backdrop-filter: blur(1.5px);
+  :global(html:has(dialog[open])) {
+    overflow: hidden;
   }
+
   .modal {
-    position: relative;
-    background: #fff;
-    padding: 2.2rem 1.5rem 1.5rem 1.5rem;
-    border-radius: 1.1rem;
     width: 100%;
-    max-width: 410px;
-    box-shadow: 0 16px 40px rgba(15, 23, 42, 0.12);
-    animation: modal-pop 0.18s ease both;
-    overflow: visible;
-    margin: 1rem;
-    display: flex;
-    flex-direction: column;
-    max-height: 90vh;
-  }
-  .modal-scrollable-content {
-    max-height: 70vh;
-    padding-bottom: 2.5rem;
-  }
-  @keyframes modal-pop {
-    0% { transform: scale(0.96) translateY(16px); opacity: 0.7; }
-    100% { transform: scale(1) translateY(0); opacity: 1; }
-  }
-  .modal-close-btn {
-    position: absolute;
-    top: 1.1rem;
-    right: 1.1rem;
-    background: none;
+    max-width: 100%;
+    max-height: 92dvh;
+    margin: auto 0 0;
+    padding: 0;
     border: none;
-    font-size: 1.5rem;
-    color: #64748b;
-    cursor: pointer;
-    padding: 0.1em 0.4em;
-    border-radius: 50%;
-    transition: background 0.15s, color 0.15s;
-    line-height: 1;
-    z-index: 2;
+    border-radius: 1.25rem 1.25rem 0 0;
+    background: var(--ui-surface);
+    color: var(--ui-text);
+    font-family: var(--ui-font);
+    box-shadow: var(--ui-shadow-pop);
+    overflow: hidden;
+    animation: sheet-in 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
-  .modal-close-btn:hover, .modal-close-btn:focus {
-    background: #f1f5f9;
-    color: #2563eb;
+
+  .modal:focus {
     outline: none;
   }
-  @media (max-width: 600px) {
+
+  .modal::backdrop {
+    background: rgba(15, 23, 42, 0.45);
+    animation: fade-in 0.2s ease-out;
+  }
+
+  .modal__panel {
+    display: flex;
+    flex-direction: column;
+    max-height: 92dvh;
+  }
+
+  .modal__head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 1.125rem 0.625rem 0.75rem 1.25rem;
+  }
+
+  .modal__heading {
+    min-width: 0;
+  }
+
+  .modal__title {
+    margin: 0;
+    font-size: 1.125rem;
+    font-weight: 700;
+    line-height: 1.35;
+    letter-spacing: -0.015em;
+    overflow-wrap: anywhere;
+  }
+
+  .modal__subtitle {
+    margin: 0.2rem 0 0;
+    font-size: 0.8125rem;
+    line-height: 1.5;
+    color: var(--ui-text-3);
+  }
+
+  .modal__close {
+    margin-top: -0.5rem;
+  }
+
+  .modal__body {
+    padding: 0.25rem 1.25rem 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  @keyframes sheet-in {
+    from {
+      transform: translateY(2.5rem);
+      opacity: 0;
+    }
+  }
+
+  @keyframes pop-in {
+    from {
+      transform: translateY(0.5rem) scale(0.98);
+      opacity: 0;
+    }
+  }
+
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+    }
+  }
+
+  @media (min-width: 720px) {
     .modal {
-      max-width: 97vw;
-      padding: 1.2rem 0.7rem 1.2rem 0.7rem;
-      max-height: 97vh;
+      width: min(29rem, calc(100% - 2rem));
+      max-height: 88dvh;
+      margin: auto;
+      border-radius: 1.25rem;
+      animation-name: pop-in;
+      animation-duration: 0.18s;
     }
-    .modal-scrollable-content {
-      max-height: 65vh;
+
+    .modal__panel {
+      max-height: 88dvh;
     }
-    .modal-close-btn {
-      top: 0.7rem;
-      right: 0.7rem;
-      font-size: 1.2rem;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .modal,
+    .modal::backdrop {
+      animation: none;
     }
   }
 </style>
